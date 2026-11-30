@@ -13,20 +13,100 @@ data:
     use_default_settings:
       engines:
         remove:
-          # Upstream engines blocking our egress IP (home WAN reputation).
-          # Diagnosed 2026-09-03: duckduckgo serves CAPTCHA
-          # (SearxEngineCaptchaException, both replicas), karmasearch returns
-          # HTTP 403 (SearxEngineAccessDeniedException). startpage hard-blocks
-          # bot traffic with no recovery path. google is ALSO blocked but stays
-          # enabled by operator decision — while blocked, SearXNG auto-suspends
-          # it per-pod and it contributes nothing silently. Investigation
-          # tracked in GitHub issue (see docs/solutions entry if added later).
-          # Note: a ConfigMap change requires a manual
-          # `kubectl rollout restart deployment -n searxng searxng` — the
-          # settings.yml subPath mount never hot-reloads, by design in this repo.
-          - duckduckgo
+          # Engines pruned from the upstream defaults; rationale and
+          # the do-not-re-enable list live in docs/searxng.md (2026-11-30).
+          # ConfigMap changes need a manual rollout restart (subPath mount).
           - karmasearch
           - startpage
+
+    engines:
+      # Server-side engine overrides; rationale + verification evidence
+      # in docs/searxng.md (2026-11-30). Entries merge over upstream
+      # defaults by name; category overrides keep upstream-'general'
+      # engines off default searches.
+      - name: bing
+        disabled: false
+      - name: brave
+        disabled: false
+      - name: yahoo
+        disabled: false
+      - name: microsoft learn
+        disabled: false
+      - name: hackernews
+        disabled: false
+      - name: huggingface
+        disabled: false
+      - name: npm
+        disabled: false
+      - name: gitlab
+        disabled: false
+      - name: alpine linux packages
+        disabled: false
+        categories: [it]
+      - name: nuget
+        disabled: false
+        categories: [it]
+      - name: gitea.com
+        disabled: false
+        categories: [it]
+      - name: national vulnerability database
+        disabled: false
+        categories: [it]
+      - name: ollama
+        disabled: false
+        categories: [it]
+      - name: pkg.go.dev
+        disabled: false
+        categories: [it]
+      - name: crates.io
+        disabled: false
+        categories: [it]
+      - name: huggingface datasets
+        disabled: false
+        categories: [it]
+      - name: huggingface spaces
+        disabled: false
+        categories: [it]
+      - name: pi-hole.community
+        disabled: false
+      - name: free software directory
+        disabled: false
+      - name: lobste.rs
+        disabled: false
+      - name: discuss.python
+        disabled: false
+      - name: google images
+        disabled: false
+      - name: devicons
+        disabled: false
+      - name: flaticon
+        disabled: false
+      - name: iconify
+        disabled: false
+      - name: material icons
+        disabled: false
+      - name: imgur
+        disabled: false
+      - name: public domain image archive
+        disabled: false
+      - name: imdb
+        disabled: false
+      - name: rottentomatoes
+        disabled: false
+      - name: tmdb
+        disabled: false
+      - name: pixabay images
+        disabled: false
+        categories: [images, stock images]
+      - name: duckduckgo weather
+        disabled: false
+      - name: openmeteo
+        disabled: false
+      - name: goodreads
+        disabled: false
+      - name: steam
+        disabled: false
+
     general:
       debug: false
       enable_metrics: true

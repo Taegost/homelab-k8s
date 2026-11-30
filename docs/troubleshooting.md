@@ -534,6 +534,88 @@ because .NET answers probes from its thread pool).
 
 ---
 
+## SearXNG
+
+### TL;DR — what has actually gone wrong in this cluster
+
+| Incident | Looked like | Actually was | Fix |
+|----------|-------------|--------------|-----|
+| Empty/0 results from named engines (2026-09-03) | WAN IP reputation blocks (DDG CAPTCHA, karmasearch 403) | Real for DDG/karmasearch/startpage; google was mislabeled — the scrape engine upstream-disabled itself | PR #65 pruned dead engines; DDG re-enabled 2026-11-30 (PR #79) after IP flag decayed + upstream fix |
+| google returns 0, no errors in logs (2026-11-30) | IP blocking again | Upstream breakage: Google serves the engine a JS-only redirect shell (HTTP 200, `/httpservice/retry/enablejs`), parser finds nothing, logs nothing | Wait for upstream engine fix + image bump (issue #6835). google cse covers Google results meanwhile |
+| brave `TooManyRequests` (2026-11-30) | Rate-limiting / IP flag | Upstream engine bug fixed 2026-10-19 (d47cb96); our image was 3 months stale | Image bump 2026.9.3 → 2026.11.29 (PR #78) |
+| `duckduckgo` pin returns healthy count while DDG is removed | DDG working | `engines=` pin silently falls back to the whole category when the engine isn't in the loaded set | Cross-check the remove list; a removed engine can fake a healthy number |
+| GUI Preferences shows engines unchecked that config enables | Config not applied | Browser cookie holds a stale saved engine set | GUI Preferences → Restore defaults |
+
+### Engine verification method (the whole session's playbook)
+
+1. **Per-engine loop, fresh query** (recently-used queries come from the
+   Valkey cache and prove nothing):
+
+   ```bash
+   for e in "duckduckgo" "google cse" brave bing mojeek; do
+     curl -sG "https://searxng.diceninjagaming.com/search" --data-urlencode "q=<FRESH QUERY>" \
+       --data-urlencode "format=json" --data-urlencode "engines=$e" \
+       | python3 -c "import sys,json;print('$e:',len(json.load(sys.stdin).get('results',[])))"
+   done
+   ```
+
+   Pin with `engines=` tests engine *reachability* — it bypasses the
+   disabled flag. Default-search inclusion is only proven by an unpinned
+   query plus the engine Counter.
+
+2. **Logs for the smoking gun** (which failure class):
+
+   `kubectl logs -n searxng -l app=searxng --since=1h | grep -iE "captcha|denied|suspended|TooMany"`
+
+3. **Decision order before blaming the WAN IP:**
+
+   1. Stale image: check the pinned tag date vs upstream releases — engine
+      breakage is fixed upstream within weeks and looks exactly like an IP
+      block. Diff upstream engine-file history (GitHub commits API, path
+      filter) between our tag and current.
+   2. Cross-instance evidence: `searx.space/data/instances.json` per-engine
+      `error_rate` — a failure common across many public instances on
+      multiple versions = upstream breakage. Caveat: public-instance rates
+      reflect public-scale volume; brave failed 11/12 public instances the
+      same day it worked fine here.
+   3. Faithful engine replay from a shell with the same egress IP:
+      read the engine's `request()` at our image commit (raw.githubusercontent
+      URL), replay it with `curl_cffi` + the engine's impersonation, and
+      count the engine's parser markers in the response. `pip install
+      curl_cffi` if needed. Only *after* an image bump + common-failure
+      evidence does CAPTCHA/AccessDenied in logs point at IP reputation.
+   4. IP-reputation recovery: same egress IP from a home LAN browser, visit
+      the engine, solve the CAPTCHA if offered.
+
+4. **Failure signatures worth memorizing:**
+
+   | signature | meaning |
+   |---|---|
+   | 0 results, zero log lines, HTTP 200 upstream | parser/upstream breakage (google JS-wall case) |
+   | `SearxEngineTooManyRequestsException` | can be engine bug (brave case) — check upstream before blaming volume |
+   | `SearxEngineAccessDeniedException` / 403 | IP reputation OR engine bug (bitbucket-style login wall, sourcehut 404) — replay to discriminate |
+   | engine pin returns healthy count | removed-engine fallback lie — verify against the remove list |
+   | silent 200 + tiny body | login shell (bitbucket) or JS shell — inspect the actual page text |
+
+### Engine-config semantics (why settings behave the way they do)
+
+- `use_default_settings` (mapping form) + `engines.remove` prunes engines;
+  a user `engines:` block with matching `name` merges over the default via
+  recursive `update_dict` (searx/settings_loader.py) — override `disabled`
+  and `categories` by name.
+- Category `general` = fires on every default search. Upstream disables
+  big-name engines for *public-instance* reliability; a private instance
+  overrides them back on, one by one, after live verification from our IP.
+- SearXNG has no FlareSolverr hook (zero code matches, verified); CAPTCHA
+  recovery is browser-from-same-IP, and engine re-adds should wait for
+  upstream fixes (e.g. DDG: firefox impersonation fix 2d500cb).
+
+### Full engine inventory, rationale, and do-not-re-enable list
+
+See `docs/searxng.md`.
+
+---
+
 ## Application Configuration
 
 ### Wrong env var names — app connects with defaults, not configured values
