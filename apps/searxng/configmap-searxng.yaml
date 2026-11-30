@@ -40,6 +40,22 @@ data:
           # settings.yml subPath mount never hot-reloads, by design in this repo.
           - karmasearch
           - startpage
+
+    engines:
+      # Server-side engine overrides. Upstream 2026.11.x defaults disable
+      # bing/brave/yahoo for public-instance reliability; this is a private
+      # instance and each was live-verified from our egress IP on 2026-11-30
+      # (bing: 10 results, brave: 19 results, yahoo: full SERP via engine
+      # replay). Entries here merge over the default definitions by name
+      # (settings_loader), so name+disabled is all that is needed.
+      # qwant stays disabled: DataDome 403 from our IP (replay 2026-11-30).
+      # google cse, mojeek, duckduckgo are default-enabled upstream.
+      - name: bing
+        disabled: false
+      - name: brave
+        disabled: false
+      - name: yahoo
+        disabled: false
     general:
       debug: false
       enable_metrics: true
