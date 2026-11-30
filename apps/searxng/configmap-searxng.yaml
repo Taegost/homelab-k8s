@@ -111,6 +111,46 @@ data:
         disabled: false
       - name: discuss.python
         disabled: false
+      # --- Images / icons tab (all live-verified from our egress IP,
+      # 2026-11-30, engine-request replays) ---
+      - name: google images
+        disabled: false
+      - name: devicons
+        disabled: false
+      - name: flaticon
+        disabled: false
+      - name: iconify
+        disabled: false
+      - name: material icons
+        disabled: false
+      - name: imgur
+        disabled: false
+      - name: public domain image archive
+        disabled: false
+      # --- Movies (his *arr / Plex household) ---
+      - name: imdb
+        disabled: false
+      - name: rottentomatoes
+        disabled: false
+      - name: tmdb
+        disabled: false
+      # --- Stock images / weather / books (live-verified) ---
+      - name: pixabay images
+        disabled: false
+      - name: duckduckgo weather
+        disabled: false
+      - name: openmeteo
+        disabled: false
+      - name: goodreads
+        disabled: false
+      - name: steam
+        disabled: false
+      # --- Wikimedia 'maybe' list: not enabled - they are category
+      # 'general', would fire on every default search for marginal
+      # gain. Say the word if wanted; the default 'wikipedia' engine
+      # covers the common cases.
+      # --- giphy: skipped - engine scrapes an API key from giphy.com
+      # HTML; scrape returned no key on 2026-11-30, unverifiable.
     general:
       debug: false
       enable_metrics: true
