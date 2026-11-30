@@ -13,18 +13,31 @@ data:
     use_default_settings:
       engines:
         remove:
-          # Upstream engines blocking our egress IP (home WAN reputation).
-          # Diagnosed 2026-09-03: duckduckgo serves CAPTCHA
-          # (SearxEngineCaptchaException, both replicas), karmasearch returns
-          # HTTP 403 (SearxEngineAccessDeniedException). startpage hard-blocks
-          # bot traffic with no recovery path. google is ALSO blocked but stays
-          # enabled by operator decision — while blocked, SearXNG auto-suspends
-          # it per-pod and it contributes nothing silently. Investigation
-          # tracked in GitHub issue (see docs/solutions entry if added later).
+          # Engines pruned from the upstream defaults, with rationale —
+          # re-verify with the fresh-query per-engine loop (see
+          # docs/solutions/runtime-errors/searxng-engine-ip-blocking.md)
+          # before changing this list.
+          #
+          # - karmasearch: HTTP 403 to our egress IP since 2026-09-03, no
+          #   recovery path identified.
+          # - startpage: hard-blocks bot traffic; re-verified 2026-11-30
+          #   (13/14 public searx.space instances failing). Stays removed.
+          #
+          # duckduckgo removed 2026-09-03 (PR #65), RE-ENABLED 2026-11-30:
+          # the CAPTCHA flag on our WAN IP decayed (engine-request replay
+          # from the same IP: HTTP 200, 10 results, zero CAPTCHA markers),
+          # and upstream's fix (2d500cb: firefox impersonation + vqd
+          # caching) is in image 2026.11.29.
+          #
+          # google (scrape engine) is disabled upstream by default in
+          # 2026.11.x and broken for everyone (JS redirect wall, upstream
+          # issue #6835) — leave it alone. Google results instead come from
+          # google cse, default-enabled, no API key (unofficial
+          # cse.google.com element endpoint).
+          #
           # Note: a ConfigMap change requires a manual
           # `kubectl rollout restart deployment -n searxng searxng` — the
           # settings.yml subPath mount never hot-reloads, by design in this repo.
-          - duckduckgo
           - karmasearch
           - startpage
     general:
