@@ -34,7 +34,7 @@ spec:
       containers:
         - name: searxng
           # Version uses a <date>-<sha> syntax
-          image: docker.io/searxng/searxng:2026.9.3-8f452ee89
+          image: docker.io/searxng/searxng:2026.11.29-254cb8159
           ports:
             - containerPort: 8080
           env:
