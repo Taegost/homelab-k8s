@@ -13,12 +13,12 @@ data:
     use_default_settings:
       engines:
         remove:
-          # Engines pruned from the upstream defaults, with rationale —
-          # re-verify with the fresh-query per-engine loop (see
-          # docs/solutions/runtime-errors/searxng-engine-ip-blocking.md)
-          # before changing this list.
-          #
-          # - karmasearch: HTTP 403 to our egress IP since 2026-09-03, no
+          # Engines pruned from the upstream defaults, and enabled via overrides
+          # below. Full rationale, verification evidence, and the
+          # do-not-re-enable list live in docs/searxng.md (2026-11-30).
+          # ConfigMap change => manual rollout restart (subPath, by design).
+          - karmasearch
+          - startpage
           #   recovery path identified.
           # - startpage: hard-blocks bot traffic; re-verified 2026-11-30
           #   (13/14 public searx.space instances failing). Stays removed.
@@ -42,14 +42,7 @@ data:
           - startpage
 
     engines:
-      # Server-side engine overrides. Upstream 2026.11.x defaults disable
-      # bing/brave/yahoo for public-instance reliability; this is a private
-      # instance and each was live-verified from our egress IP on 2026-11-30
-      # (bing: 10 results, brave: 19 results, yahoo: full SERP via engine
-      # replay). Entries here merge over the default definitions by name
-      # (settings_loader), so name+disabled is all that is needed.
-      # qwant stays disabled: DataDome 403 from our IP (replay 2026-11-30).
-      # google cse, mojeek, duckduckgo are default-enabled upstream.
+      # See docs/searxng.md for rationale + verification (2026-11-30).
       - name: bing
         disabled: false
       - name: brave
@@ -70,11 +63,8 @@ data:
         disabled: false
       - name: gitlab
         disabled: false
-      # --- IT tab: packages / docs / repos / CVEs (all live-verified from
-      # our egress IP, 2026-11-30, engine-request replays) ---
-      # engines upstream categorizes as 'general' get a categories override
-      # to [it]: they fire only on the IT tab / !it / bangs, never on
-      # default searches. The loader merges these over defaults by name.
+      # IT-tab engines (see docs/searxng.md). general->it category
+      # overrides keep upstream-general ones off default searches.
       - name: alpine linux packages
         disabled: false
         categories: [it]
@@ -111,8 +101,7 @@ data:
         disabled: false
       - name: discuss.python
         disabled: false
-      # --- Images / icons tab (all live-verified from our egress IP,
-      # 2026-11-30, engine-request replays) ---
+      # Tab-scoped engines (see docs/searxng.md).
       - name: google images
         disabled: false
       - name: devicons
@@ -145,12 +134,6 @@ data:
         disabled: false
       - name: steam
         disabled: false
-      # --- Wikimedia 'maybe' list: not enabled - they are category
-      # 'general', would fire on every default search for marginal
-      # gain. Say the word if wanted; the default 'wikipedia' engine
-      # covers the common cases.
-      # --- giphy: skipped - engine scrapes an API key from giphy.com
-      # HTML; scrape returned no key on 2026-11-30, unverifiable.
     general:
       debug: false
       enable_metrics: true
