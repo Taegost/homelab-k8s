@@ -56,6 +56,20 @@ data:
         disabled: false
       - name: yahoo
         disabled: false
+      # IT-category engines: only fire on the IT tab / !it / !bang queries,
+      # zero cost on default searches. All live-verified from our egress IP
+      # 2026-11-30 against their real API endpoints (simple public JSON
+      # APIs, not scraping - low parser risk).
+      - name: microsoft learn
+        disabled: false
+      - name: hackernews
+        disabled: false
+      - name: huggingface
+        disabled: false
+      - name: npm
+        disabled: false
+      - name: gitlab
+        disabled: false
     general:
       debug: false
       enable_metrics: true
