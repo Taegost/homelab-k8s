@@ -49,7 +49,7 @@ data:
       - name: gitea.com
         disabled: false
         categories: [it]
-      - name: nvd
+      - name: national vulnerability database
         disabled: false
         categories: [it]
       - name: ollama
@@ -97,6 +97,7 @@ data:
         disabled: false
       - name: pixabay images
         disabled: false
+        categories: [images, stock images]
       - name: duckduckgo weather
         disabled: false
       - name: openmeteo

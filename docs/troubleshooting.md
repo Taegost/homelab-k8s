@@ -553,7 +553,8 @@ because .NET answers probes from its thread pool).
 
    ```bash
    for e in "duckduckgo" "google cse" brave bing mojeek; do
-     curl -sS "https://searxng.diceninjagaming.com/search?q=<FRESH QUERY>&format=json&engines=$e" \
+     curl -sG "https://searxng.diceninjagaming.com/search" --data-urlencode "q=<FRESH QUERY>" \
+       --data-urlencode "format=json" --data-urlencode "engines=$e" \
        | python3 -c "import sys,json;print('$e:',len(json.load(sys.stdin).get('results',[])))"
    done
    ```
