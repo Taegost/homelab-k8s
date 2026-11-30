@@ -13,46 +13,23 @@ data:
     use_default_settings:
       engines:
         remove:
-          # Engines pruned from the upstream defaults, and enabled via overrides
-          # below. Full rationale, verification evidence, and the
-          # do-not-re-enable list live in docs/searxng.md (2026-11-30).
-          # ConfigMap change => manual rollout restart (subPath, by design).
-          - karmasearch
-          - startpage
-          #   recovery path identified.
-          # - startpage: hard-blocks bot traffic; re-verified 2026-11-30
-          #   (13/14 public searx.space instances failing). Stays removed.
-          #
-          # duckduckgo removed 2026-09-03 (PR #65), RE-ENABLED 2026-11-30:
-          # the CAPTCHA flag on our WAN IP decayed (engine-request replay
-          # from the same IP: HTTP 200, 10 results, zero CAPTCHA markers),
-          # and upstream's fix (2d500cb: firefox impersonation + vqd
-          # caching) is in image 2026.11.29.
-          #
-          # google (scrape engine) is disabled upstream by default in
-          # 2026.11.x and broken for everyone (JS redirect wall, upstream
-          # issue #6835) — leave it alone. Google results instead come from
-          # google cse, default-enabled, no API key (unofficial
-          # cse.google.com element endpoint).
-          #
-          # Note: a ConfigMap change requires a manual
-          # `kubectl rollout restart deployment -n searxng searxng` — the
-          # settings.yml subPath mount never hot-reloads, by design in this repo.
+          # Engines pruned from the upstream defaults; rationale and
+          # the do-not-re-enable list live in docs/searxng.md (2026-11-30).
+          # ConfigMap changes need a manual rollout restart (subPath mount).
           - karmasearch
           - startpage
 
     engines:
-      # See docs/searxng.md for rationale + verification (2026-11-30).
+      # Server-side engine overrides; rationale + verification evidence
+      # in docs/searxng.md (2026-11-30). Entries merge over upstream
+      # defaults by name; category overrides keep upstream-'general'
+      # engines off default searches.
       - name: bing
         disabled: false
       - name: brave
         disabled: false
       - name: yahoo
         disabled: false
-      # IT-category engines: only fire on the IT tab / !it / !bang queries,
-      # zero cost on default searches. All live-verified from our egress IP
-      # 2026-11-30 against their real API endpoints (simple public JSON
-      # APIs, not scraping - low parser risk).
       - name: microsoft learn
         disabled: false
       - name: hackernews
@@ -63,8 +40,6 @@ data:
         disabled: false
       - name: gitlab
         disabled: false
-      # IT-tab engines (see docs/searxng.md). general->it category
-      # overrides keep upstream-general ones off default searches.
       - name: alpine linux packages
         disabled: false
         categories: [it]
@@ -92,7 +67,6 @@ data:
       - name: huggingface spaces
         disabled: false
         categories: [it]
-      # already it / q&a / software-wikis upstream - enable only
       - name: pi-hole.community
         disabled: false
       - name: free software directory
@@ -101,7 +75,6 @@ data:
         disabled: false
       - name: discuss.python
         disabled: false
-      # Tab-scoped engines (see docs/searxng.md).
       - name: google images
         disabled: false
       - name: devicons
@@ -116,14 +89,12 @@ data:
         disabled: false
       - name: public domain image archive
         disabled: false
-      # --- Movies (his *arr / Plex household) ---
       - name: imdb
         disabled: false
       - name: rottentomatoes
         disabled: false
       - name: tmdb
         disabled: false
-      # --- Stock images / weather / books (live-verified) ---
       - name: pixabay images
         disabled: false
       - name: duckduckgo weather
@@ -134,6 +105,7 @@ data:
         disabled: false
       - name: steam
         disabled: false
+
     general:
       debug: false
       enable_metrics: true
