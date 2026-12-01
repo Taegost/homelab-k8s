@@ -616,6 +616,29 @@ See `docs/searxng.md`.
 
 ---
 
+## Hermes Agent
+
+### Honcho peer routing — Desktop sessions write to a ghost `uid-10000` peer
+
+**Symptom:** New Desktop chats keep writing to a peer named `uid-10000`
+instead of the canonical peer — turn-start memory injection shows the
+ghost peer's (divergent) representation, and `user`-scope memory search
+from Desktop returns the ghost peer's content while other surfaces see
+the canonical peer's.
+
+**TL;DR — what has actually gone wrong**
+
+| Incident | Looked like | Actually was | Fix |
+|----------|-------------|--------------|-----|
+| Desktop memory split (2026-11-30) | `userPeerAliases` edit ignored — suspected config-not-reloaded, then a JWT-claim bypass | Alias keys are matched against the **raw** runtime identity **before** sanitization. Desktop identifies the machine owner as `uid:10000` (colon); the peer name `uid-10000` is its sanitized ghost, so a hyphenated alias key never matches and the resolver falls through to the sanitized raw ID — the ghost peer | Key the alias by the raw ID: `"uid:10000": "<peer>"` (keeping the hyphen key too is harmless), restart the agent, verify in a **new** chat — peer binding is fixed at session creation |
+
+Full write-up: [`docs/troubleshooting/hermes.md`](troubleshooting/hermes.md) —
+"Honcho peer routing" (2026-11-30). Configuration guidance:
+[`apps/honcho/README.md`](../apps/honcho/README.md) — "Gateway Identity
+Mapping" / "`userPeerAliases` keys are raw runtime IDs".
+
+---
+
 ## Application Configuration
 
 ### Wrong env var names — app connects with defaults, not configured values

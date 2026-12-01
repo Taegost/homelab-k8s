@@ -387,7 +387,54 @@ The setup wizard detects connected gateway platforms (e.g., Telegram) and asks
 "who talks to this gateway?". For a single-user homelab, pick **"just me"** —
 this sets `pinUserPeer: true`, collapsing all gateway users to the configured
 `peerName`. Picking "me + other people" maps specific runtime IDs via
-`userPeerAliases` instead, which is only needed for multi-user setups.
+`userPeerAliases` instead, which is needed for multi-user setups — and for keeping one canonical peer across multiple surfaces (see the pitfall below).
+
+#### Pitfall: `userPeerAliases` keys are raw runtime IDs, not peer names
+
+The plugin resolves a session's user peer by looking up the surface's
+**raw runtime identity** in `userPeerAliases` — a direct dict get,
+**before any sanitization** — and sanitizes only afterwards. Honcho peer
+names are sanitized (`[^a-zA-Z0-9_-]` → `-`), so the peer name you see
+is not necessarily the string the resolver matched against.
+
+This bites Desktop/web/phone surfaces: Hermes identifies the machine
+owner there as `uid:<agent-container-UID>` — **colon included**
+(`machine_owner_id()` in the plugin is `f"uid:{os.getuid()}"`). With
+agent container UID 10000 the runtime ID is `uid:10000`, the peer that
+appears in Honcho is `uid-10000` (its sanitized ghost), and an alias
+keyed `"uid-10000"` **silently never matches** — sessions keep writing
+to the ghost peer. Telegram is immune by accident: its runtime ID (the
+numeric chat ID) contains no sanitizable characters, so raw and
+sanitized forms are the same string.
+
+**Workaround — key the alias by the raw runtime identity:**
+
+```json
+"userPeerAliases": {
+  "uid:10000": "your-peer-name",
+  "uid-10000": "your-peer-name"
+}
+```
+
+- The hyphen key is dead weight — it can never match. Keep it only as
+  documentation of the ghost peer's name.
+- `pinUserPeer: true` (the wizard's "just me") sidesteps the lookup
+  entirely — the pinned `peerName` wins before aliases are consulted —
+  at the cost of collapsing all gateway users into one peer.
+- After editing `honcho.json`: **restart the agent** (config loads at
+  startup), then verify in a **new chat** — peer binding is decided at
+  session creation; existing sessions keep their old binding regardless
+  of config.
+- Diagnostic if a surface still binds wrong: send a distinctive marker
+  phrase in a new chat on that surface, then check where it landed
+  (turn-start memory injection and `user`-scope search both reveal the
+  bound peer; raw message indexing is async, ≈15 min after the turn).
+  Still a ghost peer → the raw key didn't match; re-check the raw ID.
+
+Incident record and full resolver analysis:
+[`docs/troubleshooting/hermes.md`](../../docs/troubleshooting/hermes.md)
+(2026-11-30). Convention doc:
+[`docs/solutions/integration-issues/honcho-userpeeraliases-raw-id-keys.md`](../../docs/solutions/integration-issues/honcho-userpeeraliases-raw-id-keys.md).
 
 ### Step 3: Verify
 
