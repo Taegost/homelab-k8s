@@ -196,6 +196,14 @@ spec:
               mountPath: /opt/data/.ssh/config
               subPath: config
               readOnly: true
+            # honcho.json — git-managed Honcho memory config. No apiKey here:
+            # the plugin falls back to the HONCHO_API_KEY env var (see the
+            # ConfigMap header comment for the resolution order). subPath
+            # mount does not auto-update — rollout restart after edits.
+            - name: honcho-config
+              mountPath: /opt/data/honcho.json
+              subPath: honcho.json
+              readOnly: true
           # Probes target the gateway API server's /health endpoint (8642) —
           # verified returning 200 on v2.0.0. It is independent of the
           # dashboard's auth state, so an Authentik outage (or a dashboard
@@ -249,3 +257,6 @@ spec:
         - name: ssh-config
           configMap:
             name: hermes-agent-ssh-config
+        - name: honcho-config
+          configMap:
+            name: hermes-agent-honcho-config

@@ -1,0 +1,59 @@
+# ConfigMap -- hermes-agent-honcho-config
+#
+# honcho.json for the hermes-agent pod: how Hermes connects to the self-hosted
+# Honcho memory server and how memory is processed. Git is the source of truth
+# for this file; the wizard-generated copy that used to live only on the
+# hermes-agent-data PVC is superseded by this mount.
+#
+# NO apiKey IN THIS FILE — deliberate. The honcho plugin resolves credentials
+# as: hosts.<host>.apiKey (file) OR HONCHO_API_KEY (env). The Deployment
+# injects HONCHO_API_KEY from the hermes-honcho-api-key SealedSecret, so the
+# ConfigMap carries zero secret material. Verified against the installed
+# plugin source: plugins/honcho/client.py, _connection_fields()
+#   api_key = look.pick("apiKey") or get_secret("HONCHO_API_KEY")
+#
+# Caveats:
+# - subPath mounts do NOT auto-update on ConfigMap changes. After editing,
+#   kubectl rollout restart deployment/hermes-agent -n hermes-agent.
+# - Read-only mount means `hermes honcho enable/disable` (which edits this
+#   file in place) cannot persist toggles. Enable/disable via git edit +
+#   ArgoCD sync instead.
+# - The s6-overlay fix-attrs pass chowns /opt/data on boot; its chown on this
+#   read-only mount fails silently. Same behavior as the .ssh/config mount —
+#   proven harmless.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hermes-agent-honcho-config
+  namespace: hermes-agent
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+data:
+  honcho.json: |
+    {
+      "hosts": {
+        "hermes": {
+          "peerName": "taegost",
+          "aiPeer": "Cinandriel",
+          "workspace": "Hermes",
+          "pinUserPeer": false,
+          "observationMode": "directional",
+          "writeFrequency": "async",
+          "recallMode": "hybrid",
+          "dialecticCadence": 3,
+          "dialecticReasoningLevel": "low",
+          "dialecticDepth": 2,
+          "timeout": 20,
+          "sessionStrategy": "per-session",
+          "enabled": true,
+          "saveMessages": true,
+          "logging": true,
+          "userPeerAliases": {
+            "1867874039": "taegost",
+            "uid-10000": "taegost",
+            "uid:10000": "taegost"
+          }
+        }
+      },
+      "baseUrl": "http://honcho-api.honcho.svc.cluster.local:8000"
+    }
