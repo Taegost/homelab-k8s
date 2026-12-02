@@ -48,7 +48,10 @@ data:
   # the default OpenAI client, which reads LLM_OPENAI_BASE_URL above
   # (src/llm/registry.py client_for_model_config).
   # Deriver extraction (conclusion derivation) — core memory pipeline.
-  DERIVER_MODEL_CONFIG__MODEL: "anthropic/smart"
+  # Cost-tier choice (2026-12-01): cheap. Extraction runs per-message at high
+  # volume; dream consolidation (DREAM_* in deployment-honcho-deriver.yaml)
+  # stays on the flagship tier for reasoning quality.
+  DERIVER_MODEL_CONFIG__MODEL: "anthropic/cheap"
   # Session summaries — bulk background work, cost-effective model.
   SUMMARY_MODEL_CONFIG__MODEL: "anthropic/cheap"
 
