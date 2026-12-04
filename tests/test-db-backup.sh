@@ -1,0 +1,352 @@
+#!/bin/sh
+# tests/test-db-backup.sh -- behavior tests for the shared nightly pg_dump
+# backup script (apps/postgres/configmap-db-backup-script.yaml).
+#
+# WHY THIS EXISTS (PR 92 review findings T10/T14/TG1/3/5/6): the backup
+# script's guarantees -- config guards, atomic publish, size floor,
+# prune-failure-keeps-dump, SIGKILL stranding only the temp -- previously had
+# no re-runnable proof. This harness is that proof. It is wired into
+# .githooks/pre-commit as item 15 and runs whenever the ConfigMap or this
+# file is staged.
+#
+# DESIGN:
+#   - Self-contained POSIX sh (runs under dash and bash): no cluster, no
+#     database, no python. The harness conventions (ok()/die(), mktemp -d
+#     working dir with a cleanup trap, exit-code assertions, one result line
+#     per case, final PASS/FAIL summary, non-zero exit on any failure)
+#     follow the repo's pre-commit-check test suite plan
+#     (docs/plans/2026-12-01-001-test-precommit-check-test-suite-plan.md).
+#   - The script under test is EXTRACTED from the ConfigMap YAML block
+#     scalar at run time -- never a copy-pasted duplicate, which could drift
+#     from what the cluster actually runs. Extraction strips the 4-space
+#     indent with awk; a sanity check dies loudly if extraction ever breaks.
+#   - pg_dump is stubbed via PATH: bytes written, exit code, and a post-write
+#     sleep are all env-configurable (PGDUMP_BYTES / PGDUMP_RC /
+#     PGDUMP_SLEEP). The prune-failure case additionally stubs rm -- from a
+#     second PATH dir so only that case sees it -- refusing exactly the
+#     seeded old dumps and delegating everything else to /bin/rm.
+#   - Every case runs the extracted script via `sh`, mirroring production
+#     (`sh /scripts/db-backup.sh` -- ConfigMap volumes mount files 0644,
+#     non-executable).
+#   - TZ=UTC on every invocation pins the filename timestamps, and the rm
+#     stub keys on the seeded `2025` prefix, so no case depends on the host
+#     timezone or the wall clock.
+#
+# Usage: ./tests/test-db-backup.sh   (the pre-commit hook invokes it as
+#        `bash tests/test-db-backup.sh`; the script is POSIX and runs the
+#        same under both)
+# Runtime budget: well under 10 seconds on one core.
+
+set -u
+
+REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SRC="$REPO_ROOT/apps/postgres/configmap-db-backup-script.yaml"
+
+PASS=0
+FAIL=0
+CASE_NAME=""
+CASE_FAILED=0
+
+# die is for unrecoverable setup errors (bad source, broken extraction):
+# abort immediately rather than report a suite that tested nothing.
+die() {
+    echo "FATAL: $*" >&2
+    exit 1
+}
+
+# Per-case state: begin_case/end_case bracket a case; assertions record
+# into CASE_FAILED and print a detail line only when they fail, so a green
+# run prints exactly one line per case.
+begin_case() {
+    CASE_NAME="$1"
+    CASE_FAILED=0
+}
+
+end_case() {
+    if [ "$CASE_FAILED" -eq 0 ]; then
+        PASS=$((PASS + 1))
+        echo "PASS: $CASE_NAME"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $CASE_NAME ($CASE_FAILED failed assertion(s), see detail above)"
+    fi
+}
+
+a_fail() {
+    CASE_FAILED=$((CASE_FAILED + 1))
+    echo "  ! $1"
+}
+
+# Exit-code assertion: the historical subshell-counter-loss bug class is
+# invisible in stdout, so every case asserts the exit code first.
+a_rc() {
+    [ "$2" -eq "$1" ] || a_fail "$3: expected exit $1, got $2"
+}
+
+a_eq() {
+    [ "$2" = "$1" ] || a_fail "$3: expected '$1', got '$2'"
+}
+
+# Output-needle assertion against the captured combined output of a run.
+a_grep() {
+    grep -qF -- "$1" "$2" || a_fail "$3: output missing '$1'"
+}
+
+count_dumps() {
+    # ls -1 does not list dotfiles, so the in-flight temp can never inflate
+    # this count even before its name is considered.
+    ls -1 "$BDIR" 2>/dev/null | grep -c '\.dump$'
+}
+
+count_tmp() {
+    find "$BDIR" -name '.*.tmp' 2>/dev/null | wc -l
+}
+
+# --- Setup: working dir, extraction, stubs ----------------------------------
+
+[ -f "$SRC" ] || die "source ConfigMap not found: $SRC"
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/db-backup-test.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+# chmod 0644 on the extracted copy mirrors the production mount mode; it is
+# invoked via `sh` for the same reason the CronJobs invoke the mounted copy.
+EXTRACTED="$WORK/db-backup.sh"
+
+awk '
+    inblock && $0 == "" { print ""; next }
+    inblock && $0 !~ /^    / { exit }
+    inblock { print substr($0, 5); next }
+    /^  db-backup\.sh: \|/ { inblock = 1 }
+' "$SRC" > "$EXTRACTED"
+
+# Extraction sanity: an empty or truncated extraction would otherwise test
+# nothing and report green. Die instead.
+[ -s "$EXTRACTED" ] || die "extraction from $SRC produced no script"
+grep -q '^#!/bin/sh' "$EXTRACTED" || die "extracted script lost its shebang"
+grep -q 'pg_dump' "$EXTRACTED" || die "extracted script lost its pg_dump call"
+
+# pg_dump stub: behavior set entirely by env (see header).
+STUBBIN="$WORK/bin"
+mkdir -p "$STUBBIN"
+cat > "$STUBBIN/pg_dump" <<'EOF'
+#!/bin/sh
+# test stub: PGDUMP_BYTES bytes written to the --file= target, then an
+# optional PGDUMP_SLEEP-second pause (so the caller can SIGKILL mid-run),
+# then exit PGDUMP_RC. A nonzero RC happens AFTER a partial write, which is
+# what a real mid-write pg_dump failure looks like.
+out=""
+for a in "$@"; do
+    case "$a" in
+        --file=*) out="${a#--file=}" ;;
+    esac
+done
+[ -n "$out" ] || out=/dev/null
+head -c "${PGDUMP_BYTES:-65536}" /dev/zero > "$out"
+s="${PGDUMP_SLEEP:-0}"
+[ "$s" -eq 0 ] 2>/dev/null || sleep "$s"
+exit "${PGDUMP_RC:-0}"
+EOF
+chmod 0755 "$STUBBIN/pg_dump"
+
+# rm stub for the prune-failure case: refuses (no deletion) any seeded old
+# dump and exits nonzero; everything else -- including the script's own temp
+# cleanup, should the trap ever fire -- is delegated to the real /bin/rm by
+# absolute path (a PATH lookup here would recurse into this stub).
+STUBRM="$WORK/bin-rmfail"
+mkdir -p "$STUBRM"
+cat > "$STUBRM/rm" <<'EOF'
+#!/bin/sh
+for a in "$@"; do
+    case "$a" in
+        *-2025*-*.dump) exit 1 ;;
+    esac
+done
+exec /bin/rm -f "$@"
+EOF
+chmod 0755 "$STUBRM/rm"
+
+# Per-invocation configuration, defaulted for the common (happy) case; each
+# case overrides only what it tests. CFG_DB has no dots or dashes per the
+# repo placeholder rule.
+CFG_DB=testdb
+CFG_MAX=14
+CFG_MIN=8192
+CFG_BYTES=65536
+CFG_RC=0
+CFG_SLEEP=0
+STUBPATH="$STUBBIN"
+LOG="$WORK/out.log"
+
+# Runs the extracted script exactly the way production does -- `sh`, config
+# via environment only. Leaves the exit code as the function's return so the
+# caller can assert it: rc=0; invoke "$LOG" || rc=$?
+invoke() {
+    PATH="$STUBPATH:$PATH" \
+    DB_NAME="$CFG_DB" \
+    username=testuser password=testpass \
+    BACKUP_DIR="$BDIR" \
+    TZ=UTC \
+    MAX_BACKUPS="$CFG_MAX" MIN_DUMP_BYTES="$CFG_MIN" \
+    PGDUMP_BYTES="$CFG_BYTES" PGDUMP_RC="$CFG_RC" PGDUMP_SLEEP="$CFG_SLEEP" \
+    sh "$EXTRACTED" >"$LOG" 2>&1
+}
+
+# Seeds n empty fake dumps with 2025-01 timestamps: fixed-width, always
+# lexically older than tonight's real (TZ=UTC) stamp.
+seed_dumps() {
+    n=0
+    while [ "$n" -lt "$1" ]; do
+        : > "$BDIR/$CFG_DB-202501$(printf '%02d' "$n")-000000.dump"
+        n=$((n + 1))
+    done
+}
+
+echo "=== db-backup script behavior tests ==="
+echo ""
+
+# --- Case 1: MAX_BACKUPS guard matrix ----------------------------------------
+
+begin_case "MAX_BACKUPS guard rejects 0, 00, 010, 09, abc"
+for bad in 0 00 010 09 abc; do
+    BDIR="$WORK/c1"; mkdir -p "$BDIR"
+    CFG_MAX="$bad"
+    rc=0; invoke "$LOG" || rc=$?
+    a_rc 1 "$rc" "MAX_BACKUPS=$bad"
+    a_grep "MAX_BACKUPS must be a positive integer" "$LOG" "MAX_BACKUPS=$bad"
+done
+end_case
+
+# --- Case 2: MIN_DUMP_BYTES guard matrix --------------------------------------
+
+begin_case "MIN_DUMP_BYTES guard rejects abc, 00, 0"
+for bad in abc 00 0; do
+    BDIR="$WORK/c2"; mkdir -p "$BDIR"
+    # CFG_MAX reset to a valid 14: the MAX_BACKUPS guard runs first in the
+    # script, so a leaked bad value from case 1 would fail this case with
+    # the wrong message.
+    CFG_MAX=14 CFG_MIN="$bad"
+    rc=0; invoke "$LOG" || rc=$?
+    a_rc 1 "$rc" "MIN_DUMP_BYTES=$bad"
+    a_grep "MIN_DUMP_BYTES must be a positive integer" "$LOG" "MIN_DUMP_BYTES=$bad"
+done
+end_case
+
+# --- Case 3: pg_dump failure removes the partial temp, publishes nothing ------
+
+begin_case "pg_dump failure exits 1 and leaves no *.dump and no *.tmp"
+BDIR="$WORK/c3"; mkdir -p "$BDIR"
+CFG_MAX=14 CFG_MIN=8192 CFG_BYTES=100 CFG_RC=1 CFG_SLEEP=0
+rc=0; invoke "$LOG" || rc=$?
+a_rc 1 "$rc" "pg_dump rc=1 propagates"
+a_eq 0 "$(count_dumps)" "*.dump count"
+a_eq 0 "$(count_tmp)" "*.tmp count"
+a_grep "removed partial dump" "$LOG" "EXIT trap cleanup message"
+end_case
+
+# --- Case 4: undersized dump is removed, job fails -----------------------------
+
+begin_case "undersized dump (10B vs floor 8192) is removed and the job fails"
+BDIR="$WORK/c4"; mkdir -p "$BDIR"
+CFG_MAX=14 CFG_MIN=8192 CFG_BYTES=10 CFG_RC=0 CFG_SLEEP=0
+rc=0; invoke "$LOG" || rc=$?
+a_rc 1 "$rc" "undersized dump"
+a_eq 0 "$(count_dumps)" "*.dump count"
+a_eq 0 "$(count_tmp)" "*.tmp count"
+a_grep "below the MIN_DUMP_BYTES floor" "$LOG" "size-floor message"
+end_case
+
+# --- Case 5: happy path ---------------------------------------------------------
+
+begin_case "happy path publishes exactly one seconds-precision dump"
+BDIR="$WORK/c5"; mkdir -p "$BDIR"
+CFG_MAX=14 CFG_MIN=8192 CFG_BYTES=65536 CFG_RC=0 CFG_SLEEP=0
+rc=0; invoke "$LOG" || rc=$?
+a_rc 0 "$rc" "happy path"
+a_eq 1 "$(count_dumps)" "*.dump count"
+a_eq 0 "$(count_tmp)" "*.tmp count"
+a_grep "Backup OK:" "$LOG" "success summary"
+name=$(ls -1 "$BDIR" | grep '\.dump$')
+case "$name" in
+    *-20??????-??????.dump) ;;
+    *) a_fail "filename lacks seconds-precision stamp: $name" ;;
+esac
+end_case
+
+# --- Case 5b: retention keeps exactly MAX_BACKUPS -------------------------------
+
+begin_case "retention: 20 seeded dumps + MAX_BACKUPS=14 keeps exactly 14"
+BDIR="$WORK/c5b"; mkdir -p "$BDIR"
+seed_dumps 20
+CFG_MAX=14 CFG_MIN=8192 CFG_BYTES=65536 CFG_RC=0 CFG_SLEEP=0
+rc=0; invoke "$LOG" || rc=$?
+a_rc 0 "$rc" "retention run"
+a_eq 14 "$(count_dumps)" "retained dump count"
+a_grep "retained=14" "$LOG" "summary retained count"
+end_case
+
+# --- Case 6: prune failure keeps tonight's dump and fails the job ----------------
+
+begin_case "prune failure exits 1 but keeps tonight's published dump"
+BDIR="$WORK/c6"; mkdir -p "$BDIR"
+seed_dumps 20
+CFG_MAX=14 CFG_MIN=8192 CFG_BYTES=65536 CFG_RC=0 CFG_SLEEP=0
+STUBPATH="$STUBBIN:$STUBRM"
+rc=0; invoke "$LOG" || rc=$?
+STUBPATH="$STUBBIN"
+a_rc 1 "$rc" "prune failure surfaces"
+a_eq 21 "$(count_dumps)" "tonight's dump + all 20 seeded dumps still present"
+a_eq 0 "$(count_tmp)" "*.tmp count"
+a_grep "retention prune failed" "$LOG" "prune-failure message"
+today=$(TZ=UTC date +%Y%m%d)
+newest=$(ls -1 "$BDIR" | grep '\.dump$' | sort | tail -n 1)
+case "$newest" in
+    # Quoting only the variable part: inside double quotes a `?` is a
+    # literal question mark, not a glob, so the seconds field must stay
+    # outside the quotes to match.
+    "$CFG_DB-$today-"??????.dump) ;;
+    *) a_fail "tonight's dump missing or misnamed; newest is: $newest" ;;
+esac
+end_case
+
+# --- Case 7: SIGKILL mid-dump strands only the temp -------------------------------
+
+begin_case "SIGKILL mid-dump leaves zero *.dump (only the stranded temp)"
+BDIR="$WORK/c7"; mkdir -p "$BDIR"
+CFG_MAX=14 CFG_MIN=8192 CFG_BYTES=100 CFG_RC=0 CFG_SLEEP=3
+LOG7="$WORK/out7.log"
+# Direct background command (not via invoke) so $! is exactly the `sh` PID
+# the kill below targets; env prefix is duplicated from invoke for that.
+PATH="$STUBBIN:$PATH" \
+DB_NAME="$CFG_DB" \
+username=testuser password=testpass \
+BACKUP_DIR="$BDIR" \
+TZ=UTC \
+MAX_BACKUPS="$CFG_MAX" MIN_DUMP_BYTES="$CFG_MIN" \
+PGDUMP_BYTES="$CFG_BYTES" PGDUMP_RC="$CFG_RC" PGDUMP_SLEEP="$CFG_SLEEP" \
+sh "$EXTRACTED" >"$LOG7" 2>&1 &
+RUN_PID=$!
+# Sync point: wait until the stub has created the in-flight temp (proving
+# the kill lands mid-dump, not after publish). Bounded at ~4s.
+i=0
+while [ "$i" -lt 40 ]; do
+    [ -n "$(find "$BDIR" -name '.*.tmp' 2>/dev/null)" ] && break
+    sleep 0.1
+    i=$((i + 1))
+done
+[ -n "$(find "$BDIR" -name '.*.tmp' 2>/dev/null)" ] \
+    || a_fail "stub never created the in-flight temp -- kill was not mid-dump"
+kill -9 "$RUN_PID" 2>/dev/null
+wait "$RUN_PID" 2>/dev/null
+a_eq 0 "$(count_dumps)" "*.dump count after SIGKILL"
+a_eq 1 "$(count_tmp)" "stranded temp count (SIGKILL cannot run the trap)"
+end_case
+
+# --- Summary ------------------------------------------------------------------
+
+echo ""
+if [ "$FAIL" -eq 0 ]; then
+    echo "=== PASS: all $PASS cases passed ==="
+    exit 0
+fi
+echo "=== FAIL: $FAIL of $((PASS + FAIL)) cases failed ==="
+exit 1

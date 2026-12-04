@@ -5,9 +5,9 @@ description: Use when about to commit Kubernetes YAML changes in the homelab-k8s
 
 # Homelab Validate
 
-Pre-commit verification for the homelab-k8s GitOps repo. Run before every commit that touches `.yaml` or `.yml` files.
+Pre-commit verification for the homelab-k8s GitOps repo. Run before every commit that touches `.yaml` or `.yml` files, or the db-backup test harness (`tests/test-db-backup.sh`).
 
-Scripts live in `scripts/` — run them from the repo root:
+Scripts live in `scripts/` — run them from the repo root. The one exception is the backup script behavior suite, which lives in the repo's `tests/` directory (see the last section — the pre-commit hook invokes it like the scripts below even though it is not part of this skill):
 
 ```bash
 .claude/skills/homelab-validate/scripts/sync-wave-check.sh
@@ -22,6 +22,7 @@ Scripts live in `scripts/` — run them from the repo root:
 .claude/skills/homelab-validate/scripts/smb-iocharset-check.sh
 .claude/skills/homelab-validate/scripts/cronjob-schedule-check.sh
 .claude/skills/homelab-validate/scripts/postgres-version-pin-check.sh
+tests/test-db-backup.sh
 ```
 
 ---
@@ -220,3 +221,24 @@ Enforces EXACT version lockstep between the CNPG cluster image and every nightly
 - **FAIL** when any backup job's image tag differs from the cluster's `imageName` tag. pg_dump older than the server's major version breaks every nightly dump for that app, with no alerting until a restore is attempted — hence exact equality, not just same-major.
 - **FAIL** on digest-pinned or tagless images — they cannot participate in textual lockstep.
 - The check always evaluates the whole relevant file set (cluster + every backup job), not just the staged ones: staging only the cluster still compares it against all backup jobs, read at their index content. Without a cluster manifest the jobs are compared pairwise, so a half-bumped fleet still fails.
+
+---
+
+## Backup Script Behavior Tests
+
+**Script:** `tests/test-db-backup.sh` (repo `tests/` directory — the only suite member outside this skill's `scripts/`)
+
+This check runs only when `apps/postgres/configmap-db-backup-script.yaml` or the harness itself (`tests/test-db-backup.sh`) is staged. On other commits it exits 0 with SKIP. It IS invoked by the pre-commit hook even though the script lives in `tests/` rather than `.claude/skills/homelab-validate/scripts/` — it is a self-contained behavior test suite (its own ok()/die() harness), not a repo-scanning check, so it belongs beside the other test harnesses, not beside the check scripts. Because the hook's YAML-only early exit would never see a `.sh` file, staging the harness alone also triggers the full suite.
+
+The harness extracts the shared nightly pg_dump backup script from the ConfigMap YAML block scalar at run time — never a copy-pasted duplicate, so it always tests exactly what is being committed — and runs it under `sh` (mirroring the CronJobs) with stub `pg_dump` (and, for the prune-failure case, stub `rm`) on PATH. No cluster, no database, no python; total runtime is well under a second.
+
+Asserts the script's guarantees end to end:
+
+- `MAX_BACKUPS` guard rejects `0`, `00`, `010`, `09`, `abc` (positive-integer message, exit 1) — leading zeros parse as octal in dash arithmetic and would corrupt the prune.
+- `MIN_DUMP_BYTES` guard rejects `abc`, `00`, `0` — a bad floor would otherwise silently pass every dump from inside an `if` condition, where `set -e` never fires.
+- A pg_dump failure mid-write exits 1 and leaves zero `*.dump` and zero `*.tmp` files (the EXIT trap removes the partial temp).
+- An undersized dump (below the floor) is removed and the job fails with the floor message.
+- Happy path exits 0 with exactly one `*.dump` named at seconds precision (`*-YYYYMMDD-HHMMSS.dump`), zero `*.tmp`, and the `Backup OK:` summary.
+- Retention: 20 seeded old dumps plus `MAX_BACKUPS=14` leaves exactly 14.
+- A prune failure exits 1 but KEEPS tonight's published dump (housekeeping error, not a backup error).
+- SIGKILL mid-dump leaves zero `*.dump` — the shell cannot trap it, so only the disposable dot-tmp file is stranded.

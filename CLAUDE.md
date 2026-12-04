@@ -102,7 +102,8 @@ Do not assume context is current. Read the actual files.
 
 A git pre-commit hook at `.githooks/pre-commit` runs the full validation
 suite automatically. It fires on every commit that touches `.yaml` or `.yml`
-files. The hook blocks the commit if any check fails.
+files, or the db-backup test harness (`tests/test-db-backup.sh`). The hook
+blocks the commit if any check fails.
 
 **One-time setup (per clone):**
 ```bash
@@ -127,16 +128,18 @@ The hook runs these checks (scripts at `.claude/skills/homelab-validate/scripts/
 | SMB iocharset | `smb-iocharset-check.sh` | SMB StorageClass/PV missing `iocharset=utf8` in mountOptions |
 | CronJob schedule | `cronjob-schedule-check.sh` | CronJob scheduled inside the 02:00–02:59 ET DST spring-forward dead hour — Kubernetes silently skips that fire once a year (hourly jobs and absent `timeZone` warn, non-blocking) |
 | Postgres version pin | `postgres-version-pin-check.sh` | Backup CronJob image tag not exactly matching the CNPG cluster `imageName` (a pg_dump older than the server major breaks every nightly dump with no alerting) |
+| Backup script behavior | `tests/test-db-backup.sh` (lives in the repo `tests/` dir — the only check outside the skills scripts dir) | Nightly pg_dump script guarantees regressed: `MAX_BACKUPS`/`MIN_DUMP_BYTES` guard matrix, atomic publish (failed or SIGKILLed runs leave no `*.dump`), size floor, prune failure keeps tonight's dump |
 
 The same suite can be invoked manually: `/homelab-validate`
 
 The IngressRoute, Longhorn fsGroup, NetworkPolicy, probe timeout, capability,
-env injection, and Postgres version-pin checks run conditionally — they only
-fire when `ingressroute`, `persistentvolumeclaim`, `networkpolicy`,
-`deployment`, or the CNPG cluster / `cronjob-*-db-backup` files are staged.
-The other seven checks (sync waves, YAML validity, plaintext secrets, secret
-templates, :latest tag guard, SMB iocharset, CronJob schedule) run on every
-commit that touches `.yaml` or `.yml` files. The SMB iocharset and CronJob
+env injection, Postgres version-pin, and backup script behavior checks run
+conditionally — they only fire when `ingressroute`, `persistentvolumeclaim`,
+`networkpolicy`, `deployment`, the CNPG cluster / `cronjob-*-db-backup` files,
+or the backup script ConfigMap / its test harness (`tests/test-db-backup.sh`)
+are staged. The other seven checks (sync waves, YAML validity, plaintext
+secrets, secret templates, :latest tag guard, SMB iocharset, CronJob schedule)
+run on every commit that touches `.yaml` or `.yml` files. The SMB iocharset and CronJob
 schedule checks select their targets by staged (index) content
 (`smb.csi.k8s.io` / `kind: CronJob`), so file naming cannot bypass them; the
 CronJob schedule check then re-validates the entire `apps/` CronJob fleet,
