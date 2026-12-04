@@ -7,10 +7,14 @@ set -euo pipefail
 REPO_ROOT=$(git rev-parse --show-toplevel)
 SCRIPTS="$REPO_ROOT/.claude/skills/homelab-validate/scripts"
 
-# Only run if YAML files are staged — or the db-backup test harness is:
-# committing a change to tests/test-db-backup.sh must re-run it (item 15 is
-# gated on either file), even though the harness is not YAML.
-STAGED=$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.ya?ml$|^tests/test-db-backup\.sh$' || true)
+# Only run if YAML files are staged — or one of the repo test suite's
+# non-YAML triggers is: committing a change to any tests/ harness must
+# re-run the suite that asserts it (item 15 gates on the same set), and the
+# two content-selecting check scripts (cronjob-schedule-check,
+# postgres-version-pin-check) carry their trigger logic inside themselves,
+# so either being staged must re-run the suite too. None of these is YAML,
+# so the YAML filter alone would never see them.
+STAGED=$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.ya?ml$|^tests/|cronjob-schedule-check\.sh$|postgres-version-pin-check\.sh$' || true)
 if [ -z "$STAGED" ]; then
   exit 0
 fi
@@ -151,20 +155,25 @@ else
   echo "[14/15] Postgres version-pin lockstep — SKIP (no CNPG cluster or db-backup CronJob changed)"
 fi
 
-# 15. DB backup script behavior tests — the only suite member whose script
-#     lives outside .claude/skills/homelab-validate/ (it is a self-contained
-#     behavior test harness in tests/, not a repo-scanning check). Runs when
-#     the backup script ConfigMap OR the harness itself is staged: either
-#     change can alter what the cases assert, so both re-run the whole suite.
-#     The harness extracts the script from the ConfigMap YAML at run time,
-#     so it always tests exactly what is being committed.
-if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^tests/test-db-backup\.sh$'; then
+# 15. Repo test suite — the three self-contained behavior-test harnesses in
+#     tests/ (they live outside .claude/skills/homelab-validate/ because
+#     they assert behavior, not repo state). Runs when the backup script
+#     ConfigMap, ANY tests/ harness, or EITHER covered check script
+#     (cronjob-schedule-check, postgres-version-pin-check) is staged: any
+#     of those can change what the cases assert or how the checks behave,
+#     so all three harnesses re-run together as one suite. The db-backup
+#     harness extracts its script from the ConfigMap YAML at run time, and
+#     the other two invoke their check scripts in place, so the suite always
+#     tests exactly what is being committed.
+if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^tests/|cronjob-schedule-check\.sh$|postgres-version-pin-check\.sh$'; then
   echo ""
-  echo "[15/15] DB backup script behavior tests..."
+  echo "[15/15] Repo test suite (db-backup / cronjob-schedule / postgres-version-pin)..."
   bash "$REPO_ROOT/tests/test-db-backup.sh" || FAILED=1
+  bash "$REPO_ROOT/tests/test-cronjob-schedule-check.sh" || FAILED=1
+  bash "$REPO_ROOT/tests/test-postgres-version-pin-check.sh" || FAILED=1
 else
   echo ""
-  echo "[15/15] DB backup script behavior tests — SKIP (backup script ConfigMap and harness unchanged)"
+  echo "[15/15] Repo test suite — SKIP (backup script ConfigMap, tests/ harnesses, and covered check scripts unchanged)"
 fi
 
 echo ""

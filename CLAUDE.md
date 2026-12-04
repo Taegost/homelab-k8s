@@ -102,7 +102,8 @@ Do not assume context is current. Read the actual files.
 
 A git pre-commit hook at `.githooks/pre-commit` runs the full validation
 suite automatically. It fires on every commit that touches `.yaml` or `.yml`
-files, or the db-backup test harness (`tests/test-db-backup.sh`). The hook
+files, any `tests/` harness, or either content-selecting check script
+(`cronjob-schedule-check.sh`, `postgres-version-pin-check.sh`). The hook
 blocks the commit if any check fails.
 
 **One-time setup (per clone):**
@@ -128,16 +129,19 @@ The hook runs these checks (scripts at `.claude/skills/homelab-validate/scripts/
 | SMB iocharset | `smb-iocharset-check.sh` | SMB StorageClass/PV missing `iocharset=utf8` in mountOptions |
 | CronJob schedule | `cronjob-schedule-check.sh` | CronJob scheduled inside the 02:00–02:59 ET DST spring-forward dead hour — Kubernetes silently skips that fire once a year (hourly jobs and absent `timeZone` warn, non-blocking) |
 | Postgres version pin | `postgres-version-pin-check.sh` | Backup CronJob image tag not exactly matching the CNPG cluster `imageName` (a pg_dump older than the server major breaks every nightly dump with no alerting) |
-| Backup script behavior | `tests/test-db-backup.sh` (lives in the repo `tests/` dir — the only check outside the skills scripts dir) | Nightly pg_dump script guarantees regressed: `MAX_BACKUPS`/`MIN_DUMP_BYTES` guard matrix, atomic publish (failed or SIGKILLed runs leave no `*.dump`), size floor, prune failure keeps tonight's dump |
+| Repo test suite | `tests/test-db-backup.sh`, `tests/test-cronjob-schedule-check.sh`, `tests/test-postgres-version-pin-check.sh` (live in the repo `tests/` dir — the only checks outside the skills scripts dir; all three re-run together as one suite) | Behavior regressions in the nightly pg_dump script (`MAX_BACKUPS`/`MIN_DUMP_BYTES` guard matrix, atomic publish — failed or SIGKILLed runs leave no `*.dump`, size floor, prune failure keeps tonight's dump), the CronJob dead-hour check (hour-expansion matrix incl. wraparound ranges, FAIL/WARN severity boundaries, `US/Eastern` alias), or the version-pin check (exact lockstep, digest-pin rejection, pairwise mode without a cluster manifest) |
 
 The same suite can be invoked manually: `/homelab-validate`
 
 The IngressRoute, Longhorn fsGroup, NetworkPolicy, probe timeout, capability,
-env injection, Postgres version-pin, and backup script behavior checks run
+env injection, Postgres version-pin, and repo test suite checks run
 conditionally — they only fire when `ingressroute`, `persistentvolumeclaim`,
 `networkpolicy`, `deployment`, the CNPG cluster / `cronjob-*-db-backup` files,
-or the backup script ConfigMap / its test harness (`tests/test-db-backup.sh`)
-are staged. The other seven checks (sync waves, YAML validity, plaintext
+or the backup script ConfigMap / any `tests/` harness / either covered check
+script (`cronjob-schedule-check.sh`, `postgres-version-pin-check.sh`) are
+staged. Staging any of the test-suite triggers re-runs all three harnesses
+(`tests/test-*.sh`) together, not just the one whose trigger fired. The
+other seven checks (sync waves, YAML validity, plaintext
 secrets, secret templates, :latest tag guard, SMB iocharset, CronJob schedule)
 run on every commit that touches `.yaml` or `.yml` files. The SMB iocharset and CronJob
 schedule checks select their targets by staged (index) content
