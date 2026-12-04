@@ -97,6 +97,7 @@ One irregularity to expect, not "fix": the librechat RAG job uses `librechat-rag
 
 ## Related
 
+- `docs/solutions/logic-errors/posix-shell-arithmetic-leading-zero-guard.md` — MAX_BACKUPS input is strictly validated: leading-zero values are rejected outright, because dash octal arithmetic would otherwise corrupt the prune into silently deleting the entire backup history
 - `docs/postgres-backups.md` — the operator process doc: schedule table, retention, manual triggers, restore procedure, new-app steps
 - `docs/postgres-runbooks.md` — pooler-exception class, database/role provisioning, extension creation
 - `apps/postgres/configmap-db-backup-script.yaml` — the shared script and its full inline rationale

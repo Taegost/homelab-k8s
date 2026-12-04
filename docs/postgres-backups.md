@@ -68,7 +68,7 @@ Configuration is 100% environment; the script never changes per app.
 | `DB_NAME` | (required) | Database to dump. A job without it fails immediately. |
 | `username` / `password` | (required) | Via `envFrom` the app's `<app>-db-credentials` Secret; the script maps them to `PGUSER`/`PGPASSWORD`. |
 | `MIN_DUMP_BYTES` | `8192` | Size floor. A dump smaller than this is deleted and the job fails — a "successful" dump of a few hundred bytes means something is wrong (emptied database, auth against the wrong schema). |
-| `MAX_BACKUPS` | `14` | Newest dumps to keep per database (≈ two weeks of nightly recovery points). Must be a positive integer. Optional per CronJob — no job sets it initially, so every app uses the default. |
+| `MAX_BACKUPS` | `14` | Newest dumps to keep per database (≈ two weeks of nightly recovery points). Must be a positive integer **without leading zeros** — the script rejects `00`-style values outright (dash octal arithmetic would corrupt the prune; see [the leading-zero guard learning](solutions/logic-errors/posix-shell-arithmetic-leading-zero-guard.md)). Optional per CronJob — no job sets it initially, so every app uses the default. |
 | `BACKUP_DIR` | `/backups` | Output directory (the job's PVC mount). |
 | `TZ` | (from caller) | Filename timestamp zone — the CronJobs set `America/New_York`. |
 

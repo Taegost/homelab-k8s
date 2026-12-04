@@ -63,10 +63,12 @@ data:
     MIN_DUMP_BYTES="${MIN_DUMP_BYTES:-8192}"
     MAX_BACKUPS="${MAX_BACKUPS:-14}"
 
-    # Retention must be a positive integer with no leading zeros. A 0 (or
-    # "00"...) would reach tail as `tail -n +1` (= keep the WHOLE list) --
-    # silent infinite retention, the exact opposite of what the knob
-    # promises. Fail the config loudly instead.
+    # Retention must be a positive integer with no leading zeros. Zero in
+    # any spelling (0, 00, 010...) corrupts the prune arithmetic below:
+    # dash reads leading-zero literals as octal, so $((00 + 1)) is 1 and
+    # the prune's `tail -n +1` feeds EVERY dump -- tonight's included -- to
+    # rm: a green job that silently deletes the entire backup history
+    # (retained=0). Fail the config loudly instead.
     case "$MAX_BACKUPS" in
         ''|*[!0-9]*|0*)
             echo "ERROR: MAX_BACKUPS must be a positive integer (got: '$MAX_BACKUPS')." >&2
