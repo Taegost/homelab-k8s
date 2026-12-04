@@ -53,7 +53,7 @@ data:
     # --- Configuration ---------------------------------------------------------
 
     # Without DB_NAME there is nothing to dump -- and worse, an empty name would
-    # produce a file literally named "-YYYYMMDD-HHMM.dump" and a prune glob
+    # produce a file literally named "-YYYYMMDD-HHMMSS.dump" and a prune glob
     # that could match other databases' files. Die here instead.
     if [ -z "${DB_NAME:-}" ]; then
         echo "ERROR: DB_NAME is not set -- each backup job must name its database." >&2
