@@ -11,11 +11,11 @@
 #
 # DESIGN:
 #   - Self-contained POSIX sh (runs under dash and bash): no cluster, no
-#     database, no python. The harness conventions (ok()/die(), mktemp -d
-#     working dir with a cleanup trap, exit-code assertions, one result line
-#     per case, final PASS/FAIL summary, non-zero exit on any failure)
-#     follow the repo's pre-commit-check test suite plan
-#     (docs/plans/2026-12-01-001-test-precommit-check-test-suite-plan.md).
+#     database, no python. Harness conventions: die() aborts on setup
+#     errors, begin_case/end_case bracket each case, assertion helpers
+#     record failures and print detail only when they fail, mktemp -d
+#     working dir with a cleanup trap, one result line per case, final
+#     PASS/FAIL summary, non-zero exit on any failure.
 #   - The script under test is EXTRACTED from the ConfigMap YAML block
 #     scalar at run time -- never a copy-pasted duplicate, which could drift
 #     from what the cluster actually runs. Extraction strips the 4-space
@@ -112,12 +112,22 @@ trap 'rm -rf "$WORK"' EXIT
 # invoked via `sh` for the same reason the CronJobs invoke the mounted copy.
 EXTRACTED="$WORK/db-backup.sh"
 
+# Extract from the STAGED (index) copy when one exists, matching the
+# suite's staged-content discipline (hook items 12-14 read `git show
+# :path`): under partial staging (git add -p) the index can differ from
+# the working tree, and the harness must test exactly what is being
+# committed. Untracked-fresh-clone fallback: the working-tree file.
+SRC_FILE="$SRC"
+if git -C "$REPO_ROOT" show ":apps/postgres/configmap-db-backup-script.yaml" > "$WORK/configmap-index.yaml" 2>/dev/null && [ -s "$WORK/configmap-index.yaml" ]; then
+    SRC_FILE="$WORK/configmap-index.yaml"
+fi
+
 awk '
     inblock && $0 == "" { print ""; next }
     inblock && $0 !~ /^    / { exit }
     inblock { print substr($0, 5); next }
     /^  db-backup\.sh: \|/ { inblock = 1 }
-' "$SRC" > "$EXTRACTED"
+' "$SRC_FILE" > "$EXTRACTED"
 
 # Extraction sanity: an empty or truncated extraction would otherwise test
 # nothing and report green. Die instead.
