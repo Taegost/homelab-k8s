@@ -165,7 +165,7 @@ The 10 backup CronJobs pin `image: postgres:18.3` — an exact major-version mat
 **Rule: bump the 10 CronJob image tags in the SAME change as the cluster `imageName` bump.** Both pins sit one grep apart:
 
 ```bash
-grep -rn "postgres:18" apps/postgres/cluster-postgres.yaml apps/*/cronjob-*-db-backup.yaml
+grep -rn "postgres.*:18" apps/postgres/cluster-postgres.yaml apps/*/cronjob-*-db-backup.yaml
 ```
 
 ---

@@ -63,11 +63,12 @@ data:
     MIN_DUMP_BYTES="${MIN_DUMP_BYTES:-8192}"
     MAX_BACKUPS="${MAX_BACKUPS:-14}"
 
-    # Retention must be a positive integer. A 0 would reach tail as
-    # `tail -n +1` (= keep the WHOLE list) -- silent infinite retention, the
-    # exact opposite of what the knob promises. Fail the config loudly instead.
+    # Retention must be a positive integer with no leading zeros. A 0 (or
+    # "00"...) would reach tail as `tail -n +1` (= keep the WHOLE list) --
+    # silent infinite retention, the exact opposite of what the knob
+    # promises. Fail the config loudly instead.
     case "$MAX_BACKUPS" in
-        ''|*[!0-9]*|0)
+        ''|*[!0-9]*|0*)
             echo "ERROR: MAX_BACKUPS must be a positive integer (got: '$MAX_BACKUPS')." >&2
             exit 1
             ;;

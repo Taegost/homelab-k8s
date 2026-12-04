@@ -72,17 +72,17 @@ rm main.key
 
 Follow [`bootstrap/README.md`](../bootstrap/README.md) to deploy MetalLB, Traefik, and ArgoCD in order. Once ArgoCD is running, connect it to this GitHub repository — it will sync all applications automatically from the current state of the `main` branch.
 
-### Step 5 — Verify
+### Step 5 — Restore the Postgres databases
+
+ArgoCD recreates the databases and roles declaratively, but their data comes from the nightly dumps on the Unraid `Backups` share. Restore each database following the procedure in [`docs/postgres-backups.md`](postgres-backups.md) — including the superuser extension pre-creation that extension-bearing databases (`honcho`, `librechat_rag`) require in any fresh target. Do this before the final verification below — Postgres-backed applications may not report `Healthy` until their data is restored.
+
+### Step 6 — Verify
 
 Check that all applications reach `Synced` / `Healthy` status in the ArgoCD UI. If any application fails to sync due to a `SealedSecret` decryption error, the most likely cause is that the private key restore in Step 3 did not complete correctly. Re-check the controller logs:
 
 ```bash
 kubectl logs -n kube-system -l name=sealed-secrets-controller | grep -i key
 ```
-
-### Step 6 — Restore the Postgres databases
-
-ArgoCD recreates the databases and roles declaratively, but their data comes from the nightly dumps on the Unraid `Backups` share. Restore each database following the procedure in [`docs/postgres-backups.md`](postgres-backups.md) — including the superuser extension pre-creation that extension-bearing databases (`honcho`, `librechat_rag`) require in any fresh target.
 
 ---
 
