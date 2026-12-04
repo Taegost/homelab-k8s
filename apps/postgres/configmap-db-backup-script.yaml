@@ -1,0 +1,177 @@
+# ConfigMap -- db-backup-script
+#
+# The ONE shared backup script for every nightly CNPG pg_dump CronJob (10
+# databases, all CronJobs in the postgres namespace). Each job mounts this
+# ConfigMap at /scripts and runs `sh /scripts/db-backup.sh` -- through `sh`
+# because ConfigMap volumes mount files non-executable at mode 0644.
+#
+# The CronJob manifests live beside their app's other manifests at
+# apps/<app>/cronjob-<app>-db-backup.yaml. The script is deliberately
+# app-agnostic: per-job environment variables (DB_NAME, MAX_BACKUPS, ...) are
+# the only knobs. Never fork this script for one app.
+#
+# Operator documentation (schedules, retention, restore procedure, manual
+# triggers, new-app steps) lives in docs/postgres-backups.md.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: db-backup-script
+  namespace: postgres
+data:
+  db-backup.sh: |
+    #!/bin/sh
+    # db-backup.sh -- nightly pg_dump backup for ONE CNPG database.
+    #
+    # Shared by all 10 backup CronJobs (apps/<app>/cronjob-<app>-db-backup.yaml,
+    # all in namespace postgres). Each job mounts this ConfigMap at /scripts and
+    # invokes `sh /scripts/db-backup.sh` -- via sh because ConfigMap volumes
+    # mount files 0644 (non-executable). Configuration is 100% environment:
+    #
+    #   DB_NAME           required -- the database to dump
+    #   username/password required -- via envFrom the app's
+    #                     <app>-db-credentials Secret (keys username/password);
+    #                     mapped to PGUSER/PGPASSWORD below
+    #   MIN_DUMP_BYTES    size floor; a smaller dump is deleted and the job
+    #                     fails (default 8192)
+    #   MAX_BACKUPS       newest dumps to keep per database (default 14)
+    #   BACKUP_DIR        output directory (default /backups -- the job's PVC)
+    #   TZ                filename timestamp zone -- the script sets none and
+    #                     relies on the caller; the CronJobs set
+    #                     TZ=America/New_York so stamps read ET like the
+    #                     schedule table
+    #
+    # Failure semantics: EVERY failure path deletes the output file before
+    # exiting non-zero -- a green job always means a plausible dump file
+    # exists. Operator docs: docs/postgres-backups.md.
+
+    set -eu
+
+    # --- Configuration ---------------------------------------------------------
+
+    # Without DB_NAME there is nothing to dump -- and worse, an empty name would
+    # produce a file literally named "-YYYYMMDD-HHMM.dump" and a prune glob
+    # that could match other databases' files. Die here instead.
+    if [ -z "${DB_NAME:-}" ]; then
+        echo "ERROR: DB_NAME is not set -- each backup job must name its database." >&2
+        exit 1
+    fi
+
+    # ${VAR:-default} treats unset AND empty the same, so a CronJob can set
+    # MAX_BACKUPS: "" and still get the fleet default of 14 (14 nightly dumps
+    # = two weeks of recovery points, per the backup plan's default).
+    BACKUP_DIR="${BACKUP_DIR:-/backups}"
+    MIN_DUMP_BYTES="${MIN_DUMP_BYTES:-8192}"
+    MAX_BACKUPS="${MAX_BACKUPS:-14}"
+
+    # Retention must be a positive integer. A 0 would reach tail as
+    # `tail -n +1` (= keep the WHOLE list) -- silent infinite retention, the
+    # exact opposite of what the knob promises. Fail the config loudly instead.
+    case "$MAX_BACKUPS" in
+        ''|*[!0-9]*|0)
+            echo "ERROR: MAX_BACKUPS must be a positive integer (got: '$MAX_BACKUPS')." >&2
+            exit 1
+            ;;
+    esac
+
+    # --- Database connection ---------------------------------------------------
+
+    # Credentials come from envFrom (<app>-db-credentials Secret in the
+    # postgres namespace, keys username/password -- lowercase env var names
+    # are legal in POSIX sh). They are mapped, not renamed, because pg_dump
+    # speaks PGUSER/PGPASSWORD. An empty value means the sealed secret was
+    # never filled in -- say so instead of letting auth fail cryptically.
+    if [ -z "${username:-}" ] || [ -z "${password:-}" ]; then
+        echo "ERROR: username/password missing or empty -- check the job's envFrom points at the app's <app>-db-credentials Secret (namespace postgres)." >&2
+        exit 1
+    fi
+    export PGUSER="$username"
+    export PGPASSWORD="$password"
+
+    # Connect to the CNPG *replica* service (postgres-ro), deliberately NOT
+    # the PgBouncer pooler, for two reasons:
+    # 1. pg_dump is incompatible with PgBouncer transaction pooling -- the
+    #    pooler hands server connections back between transactions, which
+    #    breaks pg_dump's snapshot and sequence synchronization
+    #    (docs/postgres-runbooks.md documents this pooler-exception class).
+    # 2. Dumping the replica keeps the read load off the primary entirely.
+    # Replica reads are made dump-safe by hot_standby_feedback=on on the
+    # Cluster (apps/postgres/cluster-postgres.yaml): without it, WAL replay
+    # on the standby can cancel a long dump read ("canceling statement due
+    # to conflict with recovery") once max_standby_streaming_delay
+    # (default 30s) expires -- loud, but that night's backup is lost.
+    export PGHOST=postgres-ro.postgres.svc.cluster.local
+    export PGPORT=5432
+
+    # --- Dump -------------------------------------------------------------------
+
+    # Filename stamps come from `date`, which follows TZ. The script never
+    # sets a timezone -- it RELIES on the caller's TZ (all backup CronJobs set
+    # TZ=America/New_York so stamps read ET like the schedule and Unraid
+    # browsing; an unset TZ would render UTC stamps, 4-5 hours off).
+    FILE="$BACKUP_DIR/${DB_NAME}-$(date +%Y%m%d-%H%M).dump"
+
+    # Failure-path cleanup: a truncated dump must never enter the restore
+    # pool. Any non-zero exit from here on -- pg_dump failing, undersized
+    # output, even a prune error -- fires this trap, removes the in-progress
+    # file, and lets the shell keep the original exit code. A green run
+    # skips the rm (the [ rc -ne 0 ] guard).
+    on_exit() {
+        rc=$?
+        if [ "$rc" -ne 0 ] && [ -f "$FILE" ]; then
+            rm -f "$FILE"
+            echo "ERROR: backup failed (rc=$rc) -- removed partial dump $FILE" >&2
+        fi
+    }
+    trap on_exit EXIT
+
+    # --format=custom: pg_dump's own container format, already zlib-compressed
+    # internally and the only format pg_restore can consume selectively.
+    # gzip is deliberately NOT wrapped around this: the dump is already
+    # compressed (double compression burns CPU nightly for ~zero gain), and a
+    # gzip pipe would mask pg_dump's exit code behind gzip's -- the direct
+    # --file= write keeps failure detection exact.
+    pg_dump --format=custom --file="$FILE" "$DB_NAME"
+
+    # --- Verify -----------------------------------------------------------------
+
+    # Size floor: a "successful" dump that is suspiciously small (auth landed
+    # on an empty schema, an emptied database) must not enter the restore
+    # pool. Fail loud, naming the floor AND the actual size. pg_dump failures
+    # never reach this line -- set -e aborts first and the EXIT trap above
+    # already removed the partial file.
+    FILE_SIZE=$(wc -c < "$FILE")
+    if [ "$FILE_SIZE" -lt "$MIN_DUMP_BYTES" ]; then
+        rm -f "$FILE"
+        echo "ERROR: dump for $DB_NAME is $FILE_SIZE bytes -- below the MIN_DUMP_BYTES floor ($MIN_DUMP_BYTES); removed, failing." >&2
+        exit 1
+    fi
+
+    # --- Prune ------------------------------------------------------------------
+
+    # Keep only the newest MAX_BACKUPS dumps for THIS database. Each app has
+    # its own PVC folder, but the glob is still scoped to "${DB_NAME}-*" so
+    # files belonging to any other database name are never matched or deleted.
+    #
+    # Why lexical sort works: the timestamp is fixed-width and zero-padded
+    # (YYYYMMDD-HHMM), so descending lexical order IS newest-first. `tail -n
+    # +$((MAX_BACKUPS + 1))` then yields exactly the surplus to delete --
+    # an EMPTY list for each app's first ~13 nights, which is why `xargs -r`
+    # is load-bearing: bare `xargs rm` exits non-zero on an empty list and
+    # would turn every early successful backup into a red job. The pipeline's
+    # exit status comes from xargs (the last command), so ls's no-match
+    # complaint on an empty folder cannot trip set -e either. The tr/xargs -0
+    # hop keeps the handoff NUL-delimited so filenames can't be mis-split.
+    ls -1 "$BACKUP_DIR"/"$DB_NAME"-*.dump 2>/dev/null |
+        sort -r |
+        tail -n +"$((MAX_BACKUPS + 1))" |
+        tr '\n' '\0' |
+        xargs -0 -r rm -f
+
+    # --- Done -------------------------------------------------------------------
+
+    # Retained count AFTER the prune (includes tonight's dump) for the
+    # summary. The command substitution's exit status is wc's (last in the
+    # pipeline), so an empty folder still reports 0 instead of failing.
+    RETAINED=$(ls -1 "$BACKUP_DIR"/"$DB_NAME"-*.dump 2>/dev/null | wc -l)
+
+    echo "Backup OK: db=$DB_NAME file=$FILE size=${FILE_SIZE}B retained=$RETAINED"
