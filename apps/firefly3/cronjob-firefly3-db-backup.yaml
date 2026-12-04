@@ -36,6 +36,14 @@ spec:
   # stay inspectable until Issue 90 adds backup-failure alerting.
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
+  # A hung run must not outlive the night: one stalled SMB write blocks
+  # pg_dump in uninterruptible I/O, and an unbounded pod holds its replica
+  # snapshot open -- with hot_standby_feedback=on that pins xmin on the
+  # primary and blocks autovacuum. 3600s is ~10x a normal dump.
+  activeDeadlineSeconds: 3600
+  # Never stack a second run beside a live one (manual trigger overlapping
+  # the nightly slot, or a run wedged under the deadline): skip it instead.
+  concurrencyPolicy: Forbid
   jobTemplate:
     spec:
       # A failed run surfaces immediately; the next nightly attempt is the
