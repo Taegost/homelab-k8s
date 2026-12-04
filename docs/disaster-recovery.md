@@ -80,6 +80,10 @@ Check that all applications reach `Synced` / `Healthy` status in the ArgoCD UI. 
 kubectl logs -n kube-system -l name=sealed-secrets-controller | grep -i key
 ```
 
+### Step 6 — Restore the Postgres databases
+
+ArgoCD recreates the databases and roles declaratively, but their data comes from the nightly dumps on the Unraid `Backups` share. Restore each database following the procedure in [`docs/postgres-backups.md`](postgres-backups.md) — including the superuser extension pre-creation that extension-bearing databases (`honcho`, `librechat_rag`) require in any fresh target.
+
 ---
 
 ## Persistent Data
@@ -92,9 +96,13 @@ NFS-backed volumes (used for large media libraries) are not replicated by Kubern
 
 ## PostgreSQL Recovery
 
-> **Backlog:** WAL archiving and point-in-time recovery (PITR) for the shared Postgres cluster are deferred pending an S3-compatible endpoint being set up. Until that is in place, Postgres has no off-cluster backup — recovery from total cluster loss would require restoring data from application-level sources.
+> Nightly logical backups now exist: every database on the shared Postgres cluster is dumped by its own CronJob to the Unraid `Backups` share. Schedules, retention, and the restore procedure are in [`docs/postgres-backups.md`](postgres-backups.md).
 >
-> When the S3 endpoint is ready, follow the checklist in `docs/postgres-runbooks.md` to enable backups, then return here to document the full restore procedure.
+> WAL archiving and point-in-time recovery (PITR) remain **deferred indefinitely** — the nightly dumps are the recovery layer, and WAL archiving is unnecessary complexity for now.
+>
+> **Accepted RPO: up to ~24 hours per database.** A restore loses everything written since that database's last successful nightly dump.
+>
+> **The NAS holds the only backup copies.** Until the offsite B2 shipper exists, losing the Unraid NAS loses the backups along with the cluster — the nightly dumps are not protection against NAS loss.
 
 ---
 

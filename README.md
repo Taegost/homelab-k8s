@@ -90,7 +90,9 @@ The cluster runs **multiple combined control-plane/worker nodes** for high avail
 Most applications share a single [CloudNativePG](https://cloudnative-pg.io/) PostgreSQL 18
 cluster (`apps/postgres/`) via per-app roles and databases. Connections go through a PgBouncer
 pooler (`postgres-pooler.postgres.svc.cluster.local`). See [docs/postgres-runbooks.md](docs/postgres-runbooks.md)
-for the workflow for adding or migrating a database-backed application.
+for the workflow for adding or migrating a database-backed application. Each database is backed
+up nightly to the Unraid `Backups` share — see [docs/postgres-backups.md](docs/postgres-backups.md)
+for the schedule, retention, and restore procedure.
 
 A shared [MariaDB](https://mariadb.org/) cluster (managed by [mariadb-operator](https://github.com/mariadb-operator/mariadb-operator)) is also available for apps that require MySQL-compatible storage. See [docs/mariadb-runbooks.md](docs/mariadb-runbooks.md) for the workflow.
 
@@ -129,6 +131,7 @@ homelab-k8s/
 │
 ├── docs/                         # Extended documentation
 │   ├── sealed-secrets.md         # How to create and rotate sealed secrets
+│   ├── postgres-backups.md       # Nightly pg_dump backups: schedule, retention, restore procedure
 │   ├── postgres-runbooks.md      # Day-two Postgres operations and migration workflow
 │   ├── disaster-recovery.md      # What to do if you rebuild the cluster|
 │   ├── storage.md                # Documentation about storage decisions

@@ -83,6 +83,7 @@ Before implementing any change, read the relevant documentation first:
 
 - **Known problems, best practices, or patterns** → `docs/solutions/` — documented solutions organized by category with searchable YAML frontmatter (`module`, `tags`, `problem_type`)
 - **New app deployment or Postgres migration** → `docs/postgres-runbooks.md`
+- **Postgres backup process (schedules, restore, adding backups)** → `docs/postgres-backups.md`
 - **New app deployment with MariaDB database** → `docs/mariadb-runbooks.md`
 - **New app deployment with MongoDB database** → `docs/mongodb-runbooks.md`
 - **Secrets workflow** → `docs/sealed-secrets.md`
@@ -312,6 +313,7 @@ homelab-k8s/
 │   ├── migration-traefik-docker.md
 │   ├── mongodb-runbooks.md       # New app + migration workflows for MongoDB
 │   ├── n8n-ha-migration.md       # n8n HA migration guide (S3, queue mode)
+│   ├── postgres-backups.md       # Nightly pg_dump backups (schedule, restore, new-app steps)
 │   ├── postgres-runbooks.md      # New app + migration workflows for CNPG
 │   ├── sealed-secrets.md         # Full sealed secrets workflow
 │   ├── storage.md                # Longhorn PVC utilisation and trim job docs

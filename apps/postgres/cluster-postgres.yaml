@@ -9,9 +9,13 @@
 # data redundancy across nodes — Longhorn is intentionally not used here to
 # avoid double-replication overhead.
 #
-# Backups: WAL archiving and PITR are deferred pending an S3-compatible
-# endpoint being set up. When ready, add a barmanObjectStore block here and
-# re-add the ScheduledBackup manifest. See docs/postgres-runbooks.md.
+# Backups: nightly logical dumps via pg_dump CronJobs are the recovery layer —
+# one CronJob per database (apps/<app>/cronjob-<app>-db-backup.yaml) runs the
+# shared script in configmap-db-backup-script.yaml and writes custom-format
+# dumps to per-app smb-backups PVCs. See docs/postgres-backups.md for the
+# schedule table, retention, and the restore procedure. WAL archiving and PITR
+# (barmanObjectStore + ScheduledBackup) are deferred indefinitely — unnecessary
+# complexity for now; revisit only if point-in-time recovery becomes a real need.
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
