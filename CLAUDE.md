@@ -125,18 +125,23 @@ The hook runs these checks (scripts at `.claude/skills/homelab-validate/scripts/
 | Capabilities | `capability-check.sh` | Missing capabilities for images that drop ALL (reads from KB) |
 | Env injection | `env-check.sh` | Deployments missing `envFrom`/`env` blocks (WARN only) |
 | SMB iocharset | `smb-iocharset-check.sh` | SMB StorageClass/PV missing `iocharset=utf8` in mountOptions |
+| CronJob schedule | `cronjob-schedule-check.sh` | CronJob scheduled inside the 02:00–02:59 ET DST spring-forward dead hour — Kubernetes silently skips that fire once a year (hourly jobs and absent `timeZone` warn, non-blocking) |
+| Postgres version pin | `postgres-version-pin-check.sh` | Backup CronJob image tag not exactly matching the CNPG cluster `imageName` (a pg_dump older than the server major breaks every nightly dump with no alerting) |
 
 The same suite can be invoked manually: `/homelab-validate`
 
 The IngressRoute, Longhorn fsGroup, NetworkPolicy, probe timeout, capability,
-and env injection checks run conditionally — they only fire when
-`ingressroute`, `persistentvolumeclaim`, `networkpolicy`, or `deployment`
-files are staged. The other six checks (sync waves, YAML validity, plaintext
-secrets, secret templates, :latest tag guard, SMB iocharset) run on every commit
-that touches `.yaml` or `.yml` files. The SMB iocharset check selects SMB
-manifests by staged (index) content (`smb.csi.k8s.io`), so file naming cannot
-bypass it. A "SKIP" for conditional checks on unrelated commits is expected and
-not a failure.
+env injection, and Postgres version-pin checks run conditionally — they only
+fire when `ingressroute`, `persistentvolumeclaim`, `networkpolicy`,
+`deployment`, or the CNPG cluster / `cronjob-*-db-backup` files are staged.
+The other seven checks (sync waves, YAML validity, plaintext secrets, secret
+templates, :latest tag guard, SMB iocharset, CronJob schedule) run on every
+commit that touches `.yaml` or `.yml` files. The SMB iocharset and CronJob
+schedule checks select their targets by staged (index) content
+(`smb.csi.k8s.io` / `kind: CronJob`), so file naming cannot bypass them; the
+CronJob schedule check then re-validates the entire `apps/` CronJob fleet,
+because the dead-hour rule is a fleet invariant. A "SKIP" for conditional
+checks on unrelated commits is expected and not a failure.
 
 ### Sync wave reference
 

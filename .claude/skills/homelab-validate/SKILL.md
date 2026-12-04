@@ -20,6 +20,8 @@ Scripts live in `scripts/` — run them from the repo root:
 .claude/skills/homelab-validate/scripts/capability-check.sh
 .claude/skills/homelab-validate/scripts/env-check.sh
 .claude/skills/homelab-validate/scripts/smb-iocharset-check.sh
+.claude/skills/homelab-validate/scripts/cronjob-schedule-check.sh
+.claude/skills/homelab-validate/scripts/postgres-version-pin-check.sh
 ```
 
 ---
@@ -186,3 +188,35 @@ Catches SMB storage manifests that mount without `iocharset=utf8`:
 - PersistentVolume with `spec.csi.driver: smb.csi.k8s.io` — the option must be in `spec.mountOptions`. A top-level `mountOptions` on a PV is silently ignored.
 
 Enforcement is kind-aware: each placement rule is checked against the matching kind only. Non-SMB storage manifests (NFS, Longhorn, local-path) are never flagged.
+
+---
+
+## CronJob Schedule Check
+
+**Script:** `scripts/cronjob-schedule-check.sh`
+
+This check runs on every commit touching `.yaml` or `.yml` files. It selects CronJob manifests by staged (index) content (`kind: CronJob`), so file naming cannot bypass it — then re-validates the ENTIRE `apps/` CronJob fleet from the working tree, because the rule below is a fleet invariant, not a per-change rule.
+
+Catches CronJobs scheduled inside the DST spring-forward dead hour:
+
+- On the spring-forward night (second Sunday in March in the US), local time jumps 02:00 → 03:00, so **02:00–02:59 America/New_York does not exist once a year**. Kubernetes silently skips a cron fire whose local time never occurs — no error, no Event, no failed job. A nightly job pinned to hour 2 ET loses one night every year with zero surfacing.
+- **FAIL** when the hour field includes 2 and `spec.timeZone` is `America/New_York` (or its IANA link `US/Eastern`). Minute offsets inside hour 2 do not help — the whole 02:00–02:59 range vanishes. Move the schedule out of hour 2 entirely.
+- **WARN** (non-blocking) for a full-coverage hour field (`*`, `*/1`, `0-23`) in ET — a true hourly job loses nothing material from the skipped fire.
+- **WARN** (non-blocking) for an absent `spec.timeZone` when the hour field includes 2 — the job fires at 02:xx UTC (harmless for DST), but that is rarely what an operator writing "2 AM" meant.
+
+Hour-field expansion supports `*`, `*/n`, `a`, `a-b` (cron-style wrap), `a-b/n`, and comma lists of those; `@`-descriptors (`@hourly`, `@daily`, …) are expanded to their equivalent hour sets. Anything unparseable warns instead of silently passing. Only the ET dead hour is enforced — other timezones' own DST transitions are out of scope.
+
+---
+
+## Postgres Version Pin Check
+
+**Script:** `scripts/postgres-version-pin-check.sh`
+
+This check runs only when `apps/postgres/cluster-postgres.yaml` or any `apps/*/cronjob-*-db-backup.yaml` is staged. On other commits it exits 0 with SKIP. When run manually with nothing staged it operates on the working tree, so it stays human-runnable.
+
+Enforces EXACT version lockstep between the CNPG cluster image and every nightly backup job:
+
+- The version is the tag after the final `:` — `ghcr.io/cloudnative-pg/postgresql:18.3` → `18.3`, `postgres:18.3` → `18.3`.
+- **FAIL** when any backup job's image tag differs from the cluster's `imageName` tag. pg_dump older than the server's major version breaks every nightly dump for that app, with no alerting until a restore is attempted — hence exact equality, not just same-major.
+- **FAIL** on digest-pinned or tagless images — they cannot participate in textual lockstep.
+- The check always evaluates the whole relevant file set (cluster + every backup job), not just the staged ones: staging only the cluster still compares it against all backup jobs, read at their index content. Without a cluster manifest the jobs are compared pairwise, so a half-bumped fleet still fails.
