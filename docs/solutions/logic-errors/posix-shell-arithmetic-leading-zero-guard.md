@@ -91,6 +91,8 @@ Placement details that make the fix complete:
 - The guard sits before the only arithmetic consumer, the prune line `tail -n +"$((MAX_BACKUPS + 1))"`.
 - No canonicalization is attempted (`sed 's/^0*//'` was considered and rejected — see Why This Works).
 
+The same guard pattern now also validates `MIN_DUMP_BYTES` — the script's other operator-supplied number — in the same file, with the identical `''|*[!0-9]*|0*` rejection. Same class-based reasoning, different failure mode behind it: a non-numeric or zero/leading-zero floor makes the `[ "$FILE_SIZE" -lt "$MIN_DUMP_BYTES" ]` size test error *inside an `if`-condition*, where `set -e` does not fire — the floor would silently pass every dump and the job stays green. Fail the config loudly instead (verified under dash; see the script's inline comment).
+
 Verified guard matrix under dash (literal patterns, this repo's script logic):
 
 | Input | Old guard `''|*[!0-9]*|0)` | New guard `''|*[!0-9]*|0*)` | Old-guard consequence |

@@ -76,6 +76,15 @@ Follow [`bootstrap/README.md`](../bootstrap/README.md) to deploy MetalLB, Traefi
 
 ArgoCD recreates the databases and roles declaratively, but their data comes from the nightly dumps on the Unraid `Backups` share. Restore each database following the procedure in [`docs/postgres-backups.md`](postgres-backups.md) — including the superuser extension pre-creation that extension-bearing databases (`honcho`, `librechat_rag`) require in any fresh target. Do this before the final verification below — Postgres-backed applications may not report `Healthy` until their data is restored.
 
+**Quiesce each application before restoring its database.** Nothing may write to — or create objects in — the target database mid-restore. Per database, in order:
+
+1. Scale the app's Deployment(s) to 0 in the app's namespace (`kubectl scale deployment --all -n <app-namespace> --replicas=0`).
+2. Restore the dump into the empty recreated database.
+3. Verify row counts against the source.
+4. Scale the application back up.
+
+ArgoCD self-heals scaled-down workloads on its next sync, so either suspend the Application in the ArgoCD UI for the duration of the restore, or accept the re-scale and set replicas back to 0 if ArgoCD syncs first.
+
 ### Step 6 — Verify
 
 Check that all applications reach `Synced` / `Healthy` status in the ArgoCD UI. If any application fails to sync due to a `SealedSecret` decryption error, the most likely cause is that the private key restore in Step 3 did not complete correctly. Re-check the controller logs:
@@ -100,7 +109,7 @@ NFS-backed volumes (used for large media libraries) are not replicated by Kubern
 >
 > WAL archiving and point-in-time recovery (PITR) remain **deferred indefinitely** — the nightly dumps are the recovery layer, and WAL archiving is unnecessary complexity for now.
 >
-> **Accepted RPO: up to ~24 hours per database.** A restore loses everything written since that database's last successful nightly dump.
+> **Accepted RPO: up to ~24 hours per database — assuming that night's run succeeded.** A restore loses everything written since the database's last successful nightly dump. A failed run is not retried until the next night (`backoffLimit: 0` — no same-night re-attempt), so after a failure the newest dump can be up to ~48 hours old; until backup-failure alerting exists (tracked in Issue 90), failed runs surface only via CronJob/Job status.
 >
 > **The NAS holds the only backup copies.** Until the offsite B2 shipper exists, losing the Unraid NAS loses the backups along with the cluster — the nightly dumps are not protection against NAS loss.
 
