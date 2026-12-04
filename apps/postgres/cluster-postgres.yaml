@@ -44,6 +44,18 @@ spec:
       # more than a handful of real connections at once.
       max_connections: "100"
 
+      # Replica reads must survive long pg_dump scans: the nightly backup
+      # jobs (apps/<app>/cronjob-*-db-backup.yaml) read postgres-ro, and
+      # without this parameter WAL replay on the standby can cancel a long
+      # dump read once max_standby_streaming_delay (default 30s) expires —
+      # "canceling statement due to conflict with recovery" — losing that
+      # night's backup. hot_standby_feedback makes the standby report its
+      # query snapshots to the primary, holding back vacuum cleanup on the
+      # primary while replica queries run. CNPG restarts instances one at a
+      # time when postgresql.parameters change — expect one rolling restart
+      # when this lands.
+      hot_standby_feedback: "on"
+
   affinity:
     # Prefer placing the primary and replica on different nodes, but do not
     # require it. With only 2 nodes, a hard requirement would leave the replica
