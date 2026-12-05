@@ -80,7 +80,11 @@ ArgoCD recreates the databases and roles declaratively, but their data comes fro
 
 1. Scale the app's Deployment(s) to 0 in the app's namespace (`kubectl scale deployment --all -n <app-namespace> --replicas=0`).
 2. Restore the dump into the empty recreated database.
-3. Verify row counts against the source.
+3. Verify the restored database directly — in a cluster loss there may be no source left to compare against:
+   - Per-table row counts against a pre-incident baseline, if one was recorded.
+   - Object-count sanity: `psql -c '\dt'` shows the schemas and tables you expect.
+   - An app-level smoke test after scaling back up (step 4) — log in, load a record list.
+   - Only when a live source still exists may row counts be compared directly; expect drift for writes made after the dump was taken.
 4. Scale the application back up.
 
 ArgoCD self-heals scaled-down workloads on its next sync, so either suspend the Application in the ArgoCD UI for the duration of the restore, or accept the re-scale and set replicas back to 0 if ArgoCD syncs first.
