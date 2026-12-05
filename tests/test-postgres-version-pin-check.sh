@@ -18,18 +18,20 @@
 #     each case runs it with cwd = a throwaway fixture repo: a `git init`
 #     tree under mktemp -d holding a fixture apps/ fleet. The real repo's
 #     index and its 10-job fleet are never read or touched. Leak detection
-#     is per-case, not blanket: the skew/digest/empty cases (2, 3, 5, 6)
-#     set fixture state that differs from the real fleet (a :17.9 tag, a
-#     digest pin, a missing fleet), so a leak flips their result and fails
-#     them; the uniform-lockstep cases (1, 4, 7) pin :18.3 exactly like
-#     the real fleet and cannot detect a leak on their own.
+#     is per-case, not blanket: the skew/digest/empty cases (2, 3, 5, 6,
+#     8, 9) set fixture state that differs from the real fleet (a :17.9
+#     tag, a digest pin, a missing fleet, a worktree-deleted job at a
+#     stale tag, a tagless registry-port image), so a leak flips their
+#     result and fails them; the uniform-lockstep cases (1, 4, 7, 10) pin
+#     :18.3 exactly like the real fleet and cannot detect a leak on their
+#     own.
 #   - The script under test is invoked IN PLACE (bash "$CHECK") -- never
 #     copied into the fixture, so the tests cannot drift from what production
 #     runs.
-#   - Both production modes are exercised: cases 1-3 run STAGED mode
-#     (fixture files git-added; index content is what the hook validates)
-#     and cases 4-7 run WORKING-TREE mode (nothing staged; the documented
-#     human-runnable fallback).
+#   - Both production modes are exercised: cases 1-3 and 8-10 run STAGED
+#     mode (fixture files git-added; index content is what the hook
+#     validates) and cases 4-7 run WORKING-TREE mode (nothing staged; the
+#     documented human-runnable fallback).
 #
 # DESIGN (harness conventions follow tests/test-db-backup.sh):
 #   - Self-contained POSIX sh (runs under dash and bash): no cluster, no
@@ -43,7 +45,7 @@
 #
 # Usage: ./tests/test-postgres-version-pin-check.sh   (the pre-commit hook
 #        invokes it as `bash tests/test-postgres-version-pin-check.sh`)
-# Runtime budget: ~2 seconds on one core (7 fixture repos).
+# Runtime budget: ~3 seconds on one core (10 fixture repos).
 
 set -u
 
@@ -300,6 +302,73 @@ run_check
 a_rc 0 "$CHECK_RC" "single-job pairwise"
 a_grep "exact lockstep 18.3" "$LOG" "single-job lockstep summary"
 a_not_grep "FAIL" "$LOG" "no FAIL in single-job case"
+end_case
+
+# --- Case 8: tracked job deleted from worktree only -> index copy compared ------
+
+# The inventory's third source: a TRACKED backup-job file deleted from the
+# working tree WITHOUT staging the deletion is invisible to both the find
+# scan and the staged ACMR diff, yet its index copy is exactly what the
+# commit would ship. Staging a cluster tag bump must compare against that
+# index copy and FAIL the stale tag (PR 92 review: the old inventory let
+# the stale-tag job be committed unchallenged).
+begin_case "tracked job deleted from worktree only still FAILs via its index copy"
+FIXN=$((FIXN + 1)); FIX="$WORK/fx$FIXN"
+mkdir -p "$FIX" || die "cannot create fixture dir $FIX"
+git -C "$FIX" init -q 2>/dev/null || die "git init failed in $FIX"
+mkcluster "ghcr.io/cloudnative-pg/postgresql:18.3"
+mkjob "app01" "postgres:18.3"
+# A tracked baseline is required -- the deletion must be of a COMMITTED file
+# to be invisible to the staged diff while still present in the index.
+stage_all
+git -C "$FIX" -c user.email=harness@example.invalid -c user.name=harness commit -qm base
+# Half-applied bump: cluster tag staged; job deleted from the working tree,
+# deletion NOT staged (index still holds the old-tag copy).
+sed -i 's/:18.3/:18.4/' "$FIX/apps/postgres/cluster-postgres.yaml"
+rm "$FIX/apps/app01/cronjob-app01-db-backup.yaml"
+git -C "$FIX" add apps/postgres/cluster-postgres.yaml
+run_check
+a_rc 1 "$CHECK_RC" "worktree-deleted job compared at index content"
+a_grep "apps/app01/cronjob-app01-db-backup.yaml" "$LOG" "index-copy job file named"
+a_grep "does not match" "$LOG" "lockstep violation message"
+a_grep "18.3" "$LOG" "stale tag shown"
+end_case
+
+# --- Case 9: tagless registry-port image FAILs (port is not a tag) --------------
+
+# "registry:5000/postgres" is TAGLESS, but the old extractor split on the
+# final colon anywhere and read the port back as version "5000/postgres" --
+# two such images then "matched" and PASSED (PR 92 review). The colon is
+# only recognized inside the last path segment, so this must FAIL.
+begin_case "tagless registry-port image FAILs instead of reading the port as a tag"
+FIXN=$((FIXN + 1)); FIX="$WORK/fx$FIXN"
+mkdir -p "$FIX" || die "cannot create fixture dir $FIX"
+git -C "$FIX" init -q 2>/dev/null || die "git init failed in $FIX"
+mkcluster "registry:5000/postgres"
+mkjob "app01" "registry:5000/postgres"
+stage_all
+run_check
+a_rc 1 "$CHECK_RC" "tagless registry-port image"
+a_grep "no version tag" "$LOG" "tagless rejection message"
+a_not_grep "exact lockstep" "$LOG" "no bogus lockstep PASS"
+end_case
+
+# --- Case 10: registry-port image WITH a tag extracts and locksteps -------------
+
+# The port must not break extraction when a real tag follows:
+# registry:5000/postgres:18.3 -> 18.3, and equal tags still lockstep.
+begin_case "registry-port image with a real tag extracts 18.3 and locksteps"
+FIXN=$((FIXN + 1)); FIX="$WORK/fx$FIXN"
+mkdir -p "$FIX" || die "cannot create fixture dir $FIX"
+git -C "$FIX" init -q 2>/dev/null || die "git init failed in $FIX"
+mkcluster "registry:5000/postgres:18.3"
+mkjob "app01" "registry:5000/postgres:18.3"
+stage_all
+run_check
+a_rc 0 "$CHECK_RC" "registry-port tag extraction"
+a_grep "exact lockstep 18.3" "$LOG" "lockstep summary"
+a_grep "registry:5000/postgres:18.3" "$LOG" "full image with port named"
+a_not_grep "FAIL" "$LOG" "no FAIL in registry-port lockstep case"
 end_case
 
 # --- Summary ------------------------------------------------------------------

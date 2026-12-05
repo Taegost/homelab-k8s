@@ -45,7 +45,7 @@
 #
 # Usage: ./tests/test-cronjob-schedule-check.sh   (the pre-commit hook
 #        invokes it as `bash tests/test-cronjob-schedule-check.sh`)
-# Runtime budget: ~3 seconds on one core (12 fixture repos).
+# Runtime budget: ~4 seconds on one core (16 fixture repos).
 
 set -u
 
@@ -130,6 +130,10 @@ CHECK_RC=0
 # Build a fresh fixture repo holding ONE CronJob manifest, staged.
 #   $1 = spec.schedule   $2 = spec.timeZone ('' = omit the field entirely)
 #   $3 = metadata.name
+#   $4 = kind value (optional; default CronJob) -- lets a case stage the
+#        quoted YAML form `kind: "CronJob"` that both content filters must
+#        still catch (PR 92 review: quoted kinds escaped prefilter and
+#        fleet scan alike).
 mkfixture() {
     FIXN=$((FIXN + 1))
     FIX="$WORK/fx$FIXN"
@@ -137,7 +141,7 @@ mkfixture() {
     git -C "$FIX" init -q 2>/dev/null || die "git init failed in $FIX"
     {
         echo "apiVersion: batch/v1"
-        echo "kind: CronJob"
+        echo "kind: ${4:-CronJob}"
         echo "metadata:"
         echo "  name: $3"
         echo "spec:"
@@ -230,6 +234,26 @@ end_case
 
 begin_case "ET '0 */12 * * *' PASSes (hours 0,12 -- no hour-2 exposure)"
 mkfixture "0 */12 * * *" "America/New_York" "test-step"
+run_check
+assert_pass_case
+end_case
+
+# --- Case 5b: stepped single-number token covering hour 2 FAILs -----------------
+
+# robfig/cron v3 (Kubernetes' parser) reads N/step as the OPEN range
+# N-max/step, not the single hour N: "0/2" fires at 0,2,...,22 and must
+# trip the dead-hour FAIL. This used to expand to {0} and silently pass
+# (PR 92 review).
+begin_case "ET '0 0/2 * * *' FAILs (stepped token 0/2 = range 0-22/2 covers hour 2)"
+mkfixture "0 0/2 * * *" "America/New_York" "test-stepped-includes"
+run_check
+assert_fail_case "02:xx America/New_York"
+end_case
+
+# --- Case 5c: stepped single-number token skipping hour 2 PASSes ---------------
+
+begin_case "ET '0 1/2 * * *' PASSes (stepped token 1/2 = hours 1,3,...,23 skips 2)"
+mkfixture "0 1/2 * * *" "America/New_York" "test-stepped-skips"
 run_check
 assert_pass_case
 end_case
@@ -339,6 +363,47 @@ a_rc 0 "$CHECK_RC" "clean fleet run"
 a_grep "PASS: no CronJob fires inside" "$LOG" "final PASS summary"
 a_not_grep "WARN" "$LOG" "no WARN in clean run"
 a_not_grep "FAIL" "$LOG" "no FAIL in clean run"
+end_case
+
+# --- Case 13: quoted kind form caught by the staged prefilter -------------------
+
+# `kind: "CronJob"` is valid YAML; the prefilter used to grep the bare
+# literal only, so a quoted manifest was never checked at all (PR 92
+# review). Both filters now match quoted and bare forms.
+begin_case "quoted kind (kind: \"CronJob\") at ET hour 2 FAILs via the staged prefilter"
+mkfixture "0 2 * * *" "America/New_York" "test-quoted-kind" '"CronJob"'
+run_check
+assert_fail_case "02:xx America/New_York"
+end_case
+
+# --- Case 14: quoted kind form caught by the fleet scan -------------------------
+
+# Same gap on the fleet side: the scan used the same bare literal, so a
+# quoted-kind apps/ CronJob escaped the fleet invariant too (PR 92 review).
+begin_case "quoted kind in an untracked apps/ CronJob FAILs via the fleet scan"
+mkfixture "0 3 * * *" "America/New_York" "test-clean-trigger-quoted"
+mkdir -p "$FIX/apps/bad"
+{
+    echo "apiVersion: batch/v1"
+    echo "kind: \"CronJob\""
+    echo "metadata:"
+    echo "  name: fleet-quoted-dead-hour"
+    echo "spec:"
+    echo "  schedule: \"0 2 * * *\""
+    echo "  timeZone: \"America/New_York\""
+    echo "  jobTemplate:"
+    echo "    spec:"
+    echo "      template:"
+    echo "        spec:"
+    echo "          containers:"
+    echo "            - name: backup"
+    echo "              image: postgres:18.3"
+} > "$FIX/apps/bad/cronjob-bad.yaml"
+run_check
+a_rc 1 "$CHECK_RC" "fleet-scan branch (quoted kind)"
+a_grep "FAIL" "$LOG" "fleet-scan branch (quoted kind)"
+a_grep "apps/bad/cronjob-bad.yaml" "$LOG" "fixture fleet file named"
+a_grep "fleet-quoted-dead-hour" "$LOG" "fixture CronJob name named"
 end_case
 
 # --- Summary ------------------------------------------------------------------

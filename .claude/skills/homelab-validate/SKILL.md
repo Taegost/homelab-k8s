@@ -198,7 +198,7 @@ Enforcement is kind-aware: each placement rule is checked against the matching k
 
 **Script:** `scripts/cronjob-schedule-check.sh`
 
-This check runs on every commit touching `.yaml` or `.yml` files. It selects CronJob manifests by staged (index) content (`kind: CronJob`), so file naming cannot bypass it — then re-validates the ENTIRE `apps/` CronJob fleet from the working tree, because the rule below is a fleet invariant, not a per-change rule.
+This check runs on every commit touching `.yaml` or `.yml` files. It selects CronJob manifests by staged (index) content (`kind: CronJob`, bare or quoted), so file naming cannot bypass it — then re-validates the ENTIRE `apps/` CronJob fleet from the working tree, because the rule below is a fleet invariant, not a per-change rule.
 
 Catches CronJobs scheduled inside the DST spring-forward dead hour:
 
@@ -207,7 +207,7 @@ Catches CronJobs scheduled inside the DST spring-forward dead hour:
 - **WARN** (non-blocking) for a full-coverage hour field (`*`, `*/1`, `0-23`) in ET — a true hourly job loses nothing material from the skipped fire.
 - **WARN** (non-blocking) for an absent `spec.timeZone` when the hour field includes 2 — the job fires at 02:xx UTC (harmless for DST), but that is rarely what an operator writing "2 AM" meant.
 
-Hour-field expansion supports `*`, `*/n`, `a`, `a-b` (cron-style wrap), `a-b/n`, and comma lists of those; `@`-descriptors (`@hourly`, `@daily`, …) are expanded to their equivalent hour sets. Anything unparseable warns instead of silently passing. Only the ET dead hour is enforced — other timezones' own DST transitions are out of scope.
+Hour-field expansion supports `*`, `*/n`, `a`, `a/n`, `a-b` (cron-style wrap), `a-b/n`, and comma lists of those; a stepped single number `a/n` is an OPEN range (Kubernetes parses `N/step` as N-max/step, so `0/2` fires at 0,2,…,22 and hits hour 2). `@`-descriptors (`@hourly`, `@daily`, …) are expanded to their equivalent hour sets. Anything unparseable warns instead of silently passing. Only the ET dead hour is enforced — other timezones' own DST transitions are out of scope.
 
 ---
 
@@ -219,7 +219,7 @@ This check runs only when `apps/postgres/cluster-postgres.yaml` or any `apps/*/c
 
 Enforces EXACT version lockstep between the CNPG cluster image and every nightly backup job:
 
-- The version is the tag after the final `:` — `ghcr.io/cloudnative-pg/postgresql:18.3` → `18.3`, `postgres:18.3` → `18.3`.
+- The version is the tag after the colon in the image's LAST path segment — `ghcr.io/cloudnative-pg/postgresql:18.3` → `18.3`, `postgres:18.3` → `18.3`, `registry:5000/postgres:18.3` → `18.3`. A registry port is not a tag: `registry:5000/postgres` is tagless and FAILs.
 - **FAIL** when any backup job's image tag differs from the cluster's `imageName` tag. pg_dump older than the server's major version breaks every nightly dump for that app, with no alerting until a restore is attempted — hence exact equality, not just same-major.
 - **FAIL** on digest-pinned or tagless images — they cannot participate in textual lockstep.
 - The check always evaluates the whole relevant file set (cluster + every backup job), not just the staged ones: staging only the cluster still compares it against all backup jobs, read at their index content. Without a cluster manifest the jobs are compared pairwise, so a half-bumped fleet still fails.
@@ -257,6 +257,8 @@ Asserts:
 
 - ET `0 2 * * *` FAILs (exit 1) with the spring-forward message and the remediation hint; `15 1 * * *` PASSes.
 - Comma (`1,2,3`), forward range (`1-5`), and cron wraparound (`22-2` → 22,23,0,1,2) hour fields covering hour 2 all FAIL in ET.
+- Stepped single-number tokens follow Kubernetes (robfig/cron v3) open-range semantics: `0/2` (hours 0,2,…,22) FAILs in ET, `1/2` (1,3,…,23) PASSes.
+- Quoted `kind: "CronJob"` manifests are caught on both paths — staged (prefilter) and working-tree `apps/` (fleet scan).
 - `*/12` (hours 0,12) PASSes — a step hour field that skips 2 has no exposure.
 - `US/Eastern` (the IANA link) FAILs at hour 2 exactly like `America/New_York`.
 - Full-coverage hourly ET (`0 * * * *`) and absent `spec.timeZone` at hour 2 WARN only (exit 0) — the severity map is contractual, so every WARN case also asserts no FAIL appears.
@@ -277,4 +279,6 @@ Asserts:
 - One job at `:17.9` among ten FAILs and NAMES the offending file (`apps/<app>/cronjob-<app>-db-backup.yaml`) with both the skewed tag and the reference pin.
 - A digest-pinned cluster `imageName` FAILs with the explicit plain-tag rejection (digests cannot participate in textual lockstep).
 - Without a cluster manifest, uniform jobs PASS pairwise and skewed jobs FAIL pairwise (working-tree mode) — a half-bumped fleet never silently passes.
+- A tracked backup job deleted from the working tree WITHOUT staging the deletion is still compared at its index content: staging a cluster tag bump FAILs against the deleted job's stale tag (its index copy is what the commit would ship).
+- A tagless registry-port image (`registry:5000/postgres`) FAILs — the port is never misread as the version — while `registry:5000/postgres:18.3` extracts `18.3` and locksteps.
 - Guard edges: no relevant files at all early-exits PASS; a single job with no cluster passes trivially (the job is its own reference — lockstep is unenforced for a one-job fleet, which is exactly why the cluster manifest matters).

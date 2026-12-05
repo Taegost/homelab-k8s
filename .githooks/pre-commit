@@ -161,19 +161,42 @@ fi
 #     ConfigMap, ANY tests/ harness, or EITHER covered check script
 #     (cronjob-schedule-check, postgres-version-pin-check) is staged: any
 #     of those can change what the cases assert or how the checks behave,
-#     so all three harnesses re-run together as one suite. The db-backup
-#     harness extracts its script from the STAGED index copy of the ConfigMap
-#     (git show :path, with a working-tree fallback on a fresh clone), so it
-#     tests exactly what is being committed; the other two invoke their check
-#     scripts in place from the working tree, which equals the index whenever
-#     whole files are staged (the normal flow; partial staging via git add -p
-#     can diverge the two).
+#     so all three harnesses re-run together as one suite. All three test
+#     exactly what is being committed: the db-backup harness extracts its
+#     script from the STAGED index copy of the ConfigMap (git show :path,
+#     with a working-tree fallback on a fresh clone), and the two
+#     check-script harnesses run against an INDEX SNAPSHOT — the four files
+#     they touch (both harnesses, both check scripts) are materialized from
+#     the index into a temp dir preserving the repo's relative layout, with
+#     a working-tree cp fallback only for files absent from the index
+#     (untracked), and the harnesses run from there: REPO_ROOT derives from
+#     $(dirname "$0")/.., so the snapshot resolves the check scripts inside
+#     the snapshot, never the real tree. Running those two from the working
+#     tree (the old behavior) diverged from the commit under partial staging
+#     (git add -p): a checker staged broken while its working-tree copy was
+#     already fixed passed the suite and still shipped broken.
 if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^tests/|cronjob-schedule-check\.sh$|postgres-version-pin-check\.sh$'; then
   echo ""
   echo "[15/15] Repo test suite (db-backup / cronjob-schedule / postgres-version-pin)..."
   bash "$REPO_ROOT/tests/test-db-backup.sh" || FAILED=1
-  bash "$REPO_ROOT/tests/test-cronjob-schedule-check.sh" || FAILED=1
-  bash "$REPO_ROOT/tests/test-postgres-version-pin-check.sh" || FAILED=1
+  # Index snapshot for the two check-script harnesses (see rationale above).
+  SNAP=$(mktemp -d "${TMPDIR:-/tmp}/homelab-precommit-tests.XXXXXX")
+  mkdir -p "$SNAP/tests" "$SNAP/.claude/skills/homelab-validate/scripts"
+  for f in \
+    tests/test-cronjob-schedule-check.sh \
+    tests/test-postgres-version-pin-check.sh \
+    .claude/skills/homelab-validate/scripts/cronjob-schedule-check.sh \
+    .claude/skills/homelab-validate/scripts/postgres-version-pin-check.sh
+  do
+    if git cat-file -e ":$f" 2>/dev/null; then
+      git show ":$f" > "$SNAP/$f"
+    else
+      cp "$REPO_ROOT/$f" "$SNAP/$f"
+    fi
+  done
+  bash "$SNAP/tests/test-cronjob-schedule-check.sh" || FAILED=1
+  bash "$SNAP/tests/test-postgres-version-pin-check.sh" || FAILED=1
+  rm -rf "$SNAP"
 else
   echo ""
   echo "[15/15] Repo test suite — SKIP (backup script ConfigMap, tests/ harnesses, and covered check scripts unchanged)"

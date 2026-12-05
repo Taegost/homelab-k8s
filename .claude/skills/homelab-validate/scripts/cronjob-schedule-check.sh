@@ -27,7 +27,8 @@
 #     YAML examples — neither is deployed, so neither is scanned.
 #
 # INPUT HANDLING (mirrors smb-iocharset-check.sh):
-#   Fires when a STAGED .yaml/.yml contains `kind: CronJob` — selection is
+#   Fires when a STAGED .yaml/.yml contains `kind: CronJob` (bare or
+#   quoted — see the prefilter below) — selection is
 #   by index content (`git show ":<path>"`), so file naming cannot bypass
 #   it. Once triggered, it scans the ENTIRE CronJob fleet in apps/ from the
 #   working tree (not just staged files — the dead-hour rule is a fleet
@@ -52,19 +53,23 @@ ALL_HOURS = set(range(24))
 
 def expand_hours(field):
     # Expand a cron HOUR field into a concrete hour set. Supported: '*',
-    # '*/n', 'a', 'a-b' (with cron-style wrap-around), 'a-b/n', and any
-    # comma list of those. Raises ValueError on anything unparseable
-    # (step 0, name token, empty list element) so the caller can WARN
-    # instead of silently passing an unknown field.
+    # '*/n', 'a', 'a/n', 'a-b' (with cron-style wrap-around), 'a-b/n', and
+    # any comma list of those. 'a/n' is an OPEN range, not the single hour
+    # 'a': robfig/cron v3 (Kubernetes' parser) reads N/step as N-max/step,
+    # so '0/2' fires at 0,2,...,22. Raises ValueError on anything
+    # unparseable (step 0, name token, empty list element) so the caller
+    # can WARN instead of silently passing an unknown field.
     hours = set()
     for tok in field.split(','):
         tok = tok.strip()
         if not tok:
             raise ValueError('empty list element')
         step = 1
+        stepped = False
         if '/' in tok:
             tok, _, s = tok.partition('/')
             step = int(s)
+            stepped = True
             if step <= 0:
                 raise ValueError('step must be positive')
         if tok == '*':
@@ -78,9 +83,11 @@ def expand_hours(field):
                 # Cron ranges may wrap: 22-2 means 22,23,0,1,2
                 rng = (list(range(a, 24)) + list(range(0, b + 1)))[::step]
         else:
-            # Single number with a step (robfig/cron, which Kubernetes
-            # uses, treats "5/2" as the range 5-5 step 2 → just {5})
-            rng = [int(tok)]
+            # Single number. A step makes it open-ended: robfig/cron v3
+            # (which Kubernetes uses) parses "N/step" as the range
+            # N-max/step, so "0/2" fires at 0,2,4,...,22 and CAN hit the
+            # dead hour — only a bare "5" is exactly {5}.
+            rng = range(int(tok), 24, step) if stepped else [int(tok)]
         for h in rng:
             hours.add(h % 24)
     return hours
@@ -170,21 +177,24 @@ for s, msg in statuses:
 sys.exit(0)
 PYEOF
 
-# Prefilter: any staged YAML mentioning `kind: CronJob`. Reads INDEX content
-# via `git show ":<path>"`, so selection cannot be bypassed by filename or
-# affected by unstaged working-tree edits. (grep -F literal — a quoted
-# `kind: "CronJob"` would slip past the prefilter, but that worst case is
-# only a missed trigger: apps/ manifests already committed are still covered
-# by the fleet scan on the next CronJob-touching commit.)
+# Prefilter: any staged YAML mentioning `kind: CronJob` — bare or quoted.
+# YAML allows `kind: "CronJob"` (or single-quoted); grepping only the bare
+# literal let a quoted manifest skip the check entirely, and the fleet scan
+# below is no backstop for that (it grepped the same bare literal). Both
+# filters therefore match both forms. Reads INDEX content via
+# `git show ":<path>"`, so selection cannot be bypassed by filename or
+# affected by unstaged working-tree edits.
 #
 # Paths are NUL-delimited (`-z` + `grep -z`) and held in a bash array, for
 # the same non-ASCII-filename reason smb-iocharset-check.sh documents.
 files=()
 while IFS= read -r -d '' f; do
-  # grep -F, NOT -q: -q exits on first match and closes the pipe early, so
+  # grep -E, NOT -q: -q exits on first match and closes the pipe early, so
   # git show takes SIGPIPE on large blobs — under pipefail that reads as a
-  # pipeline failure and the matched file is dropped.
-  if git show ":$f" 2>/dev/null | grep -F "kind: CronJob" >/dev/null; then
+  # pipeline failure and the matched file is dropped. Over-matching is
+  # harmless: this only decides whether to run the python checker, which
+  # prints "no CronJob resources" for a file without any.
+  if git show ":$f" 2>/dev/null | grep -E $'kind: ["\']?CronJob["\']?' >/dev/null; then
     files+=("$f")
   fi
 done < <(git diff --cached --name-only -z --diff-filter=ACMR | grep -zE '\.(yaml|yml)$' || true)
@@ -195,14 +205,16 @@ if [ ${#files[@]} -eq 0 ]; then
 fi
 
 # Fleet scan candidates: every apps/ file whose working-tree content
-# contains `kind: CronJob`. -I skips binary; -Z keeps NUL-delimited paths.
+# contains `kind: CronJob`, bare or quoted — same reason as the staged
+# prefilter: a quoted manifest must not escape the fleet invariant either.
+# -I skips binary; -Z keeps NUL-delimited paths.
 # grep prints absolute paths here; normalized to repo-relative so display
 # and the dedup key match the staged prefilter list.
 # Restricted to apps/ — see SCOPING DECISIONS above.
 crons=()
 while IFS= read -r -d '' f; do
   crons+=("${f#"$REPO_ROOT"/}")
-done < <(grep -rIlZ --include='*.yaml' --include='*.yml' -e 'kind: CronJob' "$REPO_ROOT/apps" 2>/dev/null || true)
+done < <(grep -rIlZ --include='*.yaml' --include='*.yml' -E $'kind: ["\']?CronJob["\']?' "$REPO_ROOT/apps" 2>/dev/null || true)
 
 failures=0
 

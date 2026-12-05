@@ -34,10 +34,19 @@ REPO_ROOT=$(git rev-parse --show-toplevel)
 CLUSTER_REL="apps/postgres/cluster-postgres.yaml"
 
 # The relevant file set: the CNPG cluster manifest plus every db-backup
-# CronJob under apps/ — union of the working tree (find) and whatever
-# relevant paths are STAGED: a newly added backup CronJob may exist only in
-# the index (staged before the working tree is written, or created by the
-# hook caller), and omitting it would let a skewed half-applied bump pass.
+# CronJob under apps/ — union of THREE sources:
+#   1. the working tree (find),
+#   2. whatever relevant paths are STAGED: a newly added backup CronJob may
+#      exist only in the index (staged before the working tree is written,
+#      or created by the hook caller), and omitting it would let a skewed
+#      half-applied bump pass,
+#   3. every relevant path TRACKED in the index (git ls-files): a tracked
+#      job deleted from the working tree WITHOUT staging the deletion
+#      appears in neither list above, yet its index copy is exactly what
+#      the commit would ship — omitting it would let a stale-tag job be
+#      committed unchallenged (PR 92 review).
+# Staged mode reads the index copy of each path (identical to the commit);
+# manual mode still skips paths absent from the working tree.
 # Paths are root-relative to match git's view; sorted for stable output.
 declare -A pathset
 pathset["$CLUSTER_REL"]=1
@@ -49,6 +58,11 @@ while IFS= read -r -d '' f; do
     apps/*/cronjob-*-db-backup.yaml) pathset["$f"]=1 ;;
   esac
 done < <(git diff --cached --name-only -z --diff-filter=ACMR || true)
+while IFS= read -r -d '' f; do
+  case "$f" in
+    apps/*/cronjob-*-db-backup.yaml) pathset["$f"]=1 ;;
+  esac
+done < <(git ls-files -z -- 'apps/*/cronjob-*-db-backup.yaml' 2>/dev/null || true)
 rel_paths=()
 while IFS= read -r -d '' f; do
   rel_paths+=("$f")
@@ -84,19 +98,25 @@ failures = []
 entries = []  # (display_path, role, [(image, tag)])
 
 def extract_tag(img):
-    # Version = the tag after the FINAL colon: ghcr.io/cloudnative-pg/
-    # postgresql:18.3 -> 18.3, postgres:18.3 -> 18.3. A registry port
-    # (host:5000/image:tag) still resolves correctly because the split is
-    # from the right. Digest-pinned or tagless images cannot participate
-    # in textual lockstep and are rejected explicitly rather than letting
-    # the hex digest fail the equality test with a baffling message.
+    # Version = the tag after the colon in the LAST path segment:
+    # ghcr.io/cloudnative-pg/postgresql:18.3 -> 18.3,
+    # postgres:18.3 -> 18.3, registry:5000/postgres:18.3 -> 18.3.
+    # The colon is recognized only inside the final segment because a
+    # registry PORT is not a tag: splitting on the final colon anywhere
+    # read the port of a tagless "registry:5000/postgres" back as version
+    # "5000/postgres", and two such images then "matched" instead of
+    # failing (PR 92 review). Digest-pinned or tagless images cannot
+    # participate in textual lockstep and are rejected explicitly rather
+    # than letting the hex digest fail the equality test with a baffling
+    # message.
     if not img or not isinstance(img, str):
         return None, 'missing image'
     if '@' in img:
         return None, f'digest-pinned image "{img}" — version lockstep needs a plain tag'
-    if ':' not in img:
+    repo = img.rsplit('/', 1)[-1]
+    if ':' not in repo:
         return None, f'image "{img}" has no version tag'
-    tag = img.rsplit(':', 1)[1]
+    tag = repo.rsplit(':', 1)[1]
     if not tag:
         return None, f'image "{img}" has an empty tag'
     return tag, None
