@@ -162,9 +162,12 @@ fi
 #     (cronjob-schedule-check, postgres-version-pin-check) is staged: any
 #     of those can change what the cases assert or how the checks behave,
 #     so all three harnesses re-run together as one suite. The db-backup
-#     harness extracts its script from the ConfigMap YAML at run time, and
-#     the other two invoke their check scripts in place, so the suite always
-#     tests exactly what is being committed.
+#     harness extracts its script from the STAGED index copy of the ConfigMap
+#     (git show :path, with a working-tree fallback on a fresh clone), so it
+#     tests exactly what is being committed; the other two invoke their check
+#     scripts in place from the working tree, which equals the index whenever
+#     whole files are staged (the normal flow; partial staging via git add -p
+#     can diverge the two).
 if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^tests/|cronjob-schedule-check\.sh$|postgres-version-pin-check\.sh$'; then
   echo ""
   echo "[15/15] Repo test suite (db-backup / cronjob-schedule / postgres-version-pin)..."

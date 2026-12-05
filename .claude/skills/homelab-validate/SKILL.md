@@ -230,7 +230,7 @@ Enforces EXACT version lockstep between the CNPG cluster image and every nightly
 
 **Script:** `tests/test-db-backup.sh` (repo `tests/` directory — the suite members outside this skill's `scripts/`)
 
-Item 15 of the pre-commit hook runs all three `tests/test-*.sh` harnesses together as one suite, whenever the backup script ConfigMap, ANY `tests/` harness, or either covered check script (`cronjob-schedule-check.sh`, `postgres-version-pin-check.sh`) is staged. On other commits it exits 0 with SKIP. The harnesses ARE invoked by the pre-commit hook even though they live in `tests/` rather than `.claude/skills/homelab-validate/scripts/` — they are self-contained behavior test suites (their own ok()/die() harnesses), not repo-scanning checks, so they belong beside the other test harnesses, not beside the check scripts. Because the hook's YAML-only early exit would never see a `.sh` file, staging any of the non-YAML triggers also runs the full suite.
+Item 15 of the pre-commit hook runs all three `tests/test-*.sh` harnesses together as one suite, whenever the backup script ConfigMap, ANY `tests/` harness, or either covered check script (`cronjob-schedule-check.sh`, `postgres-version-pin-check.sh`) is staged. On other commits it exits 0 with SKIP. The harnesses ARE invoked by the pre-commit hook even though they live in `tests/` rather than `.claude/skills/homelab-validate/scripts/` — they are self-contained behavior test suites (their own die()/begin_case/end_case assertion harnesses), not repo-scanning checks, so they belong beside the other test harnesses, not beside the check scripts. Because the hook's YAML-only early exit would never see a `.sh` file, staging any of the non-YAML triggers also runs the full suite.
 
 The harness extracts the shared nightly pg_dump backup script from the ConfigMap YAML block scalar at run time — never a copy-pasted duplicate, so it always tests exactly what is being committed — and runs it under `sh` (mirroring the CronJobs) with stub `pg_dump` (and, for the prune-failure case, stub `rm`) on PATH. No cluster, no database, no python; total runtime is well under a second.
 
@@ -261,7 +261,7 @@ Asserts:
 - `US/Eastern` (the IANA link) FAILs at hour 2 exactly like `America/New_York`.
 - Full-coverage hourly ET (`0 * * * *`) and absent `spec.timeZone` at hour 2 WARN only (exit 0) — the severity map is contractual, so every WARN case also asserts no FAIL appears.
 - Unparseable schedules (bad hour token, wrong field count) WARN with "not checked" — never a silent pass.
-- Fleet-scan scoping: a committed bad CronJob under the fixture's `apps/` fails through the fleet branch with the fixture-relative path named, which doubles as isolation proof — that path can only appear if the scan resolved to the fixture, not the real fleet.
+- Fleet-scan scoping: an untracked bad CronJob under the fixture's `apps/` fails through the fleet branch with the fixture-relative path named, which doubles as isolation proof — that path can only appear if the scan resolved to the fixture, not the real (clean) fleet.
 
 ---
 

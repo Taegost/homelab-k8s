@@ -17,9 +17,12 @@
 #     and cwd-relative git commands (index reads, staged-mode detection), so
 #     each case runs it with cwd = a throwaway fixture repo: a `git init`
 #     tree under mktemp -d holding a fixture apps/ fleet. The real repo's
-#     index and its 10-job fleet are never read or touched -- the lockstep
-#     cases stage fixture files whose tags deliberately differ from the real
-#     fleet's pins, so any index leak would flip the result and fail the case.
+#     index and its 10-job fleet are never read or touched. Leak detection
+#     is per-case, not blanket: the skew/digest/empty cases (2, 3, 5, 6)
+#     set fixture state that differs from the real fleet (a :17.9 tag, a
+#     digest pin, a missing fleet), so a leak flips their result and fails
+#     them; the uniform-lockstep cases (1, 4, 7) pin :18.3 exactly like
+#     the real fleet and cannot detect a leak on their own.
 #   - The script under test is invoked IN PLACE (bash "$CHECK") -- never
 #     copied into the fixture, so the tests cannot drift from what production
 #     runs.

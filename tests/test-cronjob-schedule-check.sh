@@ -5,8 +5,11 @@
 #
 # WHY THIS EXISTS (PR 92 verification round 1): the check script shipped
 # without a permanent test harness, so its hour-expansion matrix (wraparound
-# ranges, steps, comma lists, @-descriptors) and its FAIL/WARN/PASS severity
-# boundaries had no re-runnable proof. This harness is that proof. It is
+# ranges, steps, comma lists) and its FAIL/WARN/PASS severity
+# boundaries had no re-runnable proof. This harness is that proof.
+# NOT covered by any case (implemented in the check but untested here):
+# @-descriptor expansion, the no-schedule WARN, and non-ET hour-2
+# timezones. It is
 # wired into .githooks/pre-commit as part of item 15 and runs whenever the
 # repo test suite's triggers are staged (the backup ConfigMap, any tests/
 # harness, or either content-selecting check script).
@@ -16,10 +19,11 @@
 #     and cwd-relative git commands (staged prefilter, fleet scan root), so
 #     each case runs it with cwd = a throwaway fixture repo: a `git init`
 #     tree under mktemp -d holding exactly one staged CronJob. The real
-#     repo's index and apps/ fleet are never read or touched -- proven by the
-#     fleet-scan case, whose fixture-apps FAIL path can only appear if the
-#     scan resolved to the fixture, and by cases 1-10, which would otherwise
-#     drag the whole real CronJob fleet into every result.
+#     repo's index and apps/ fleet are never read or touched. Isolation is
+#     proven ONLY by the fleet-scan case (case 11), whose fixture-apps FAIL
+#     path can appear only if the scan resolved to the fixture: the real
+#     fleet is clean, so a leak would make cases 1-10 silently pass
+#     unchanged rather than fail.
 #   - The script under test is invoked IN PLACE (bash "$CHECK") -- never
 #     copied into the fixture, so the tests cannot drift from what production
 #     runs.
@@ -277,12 +281,13 @@ end_case
 
 # --- Case 11: fleet scan is scoped to the fixture's apps/ tree -------------------
 
-# Isolation proof: a BAD committed CronJob under <fixture>/apps/bad/ must
-# fail the check through the fleet-scan branch (working tree, not index),
-# with the FAIL naming the fixture-relative apps path. If the script ever
-# resolved REPO_ROOT to the real repo, this path could not appear and the
-# case would fail. The staged trigger file itself is clean (hour 3).
-begin_case "fleet scan FAILs on a committed apps/ CronJob beside a clean staged file"
+# Isolation proof: a BAD untracked CronJob under <fixture>/apps/bad/ (never
+# git-added) must fail the check through the fleet-scan branch (working
+# tree, not index), with the FAIL naming the fixture-relative apps path. If
+# the script ever resolved REPO_ROOT to the real repo, this path could not
+# appear and the case would fail. The staged trigger file itself is clean
+# (hour 3).
+begin_case "fleet scan FAILs on an untracked apps/ CronJob beside a clean staged file"
 mkfixture "0 3 * * *" "America/New_York" "test-clean-trigger"
 mkdir -p "$FIX/apps/bad"
 {
