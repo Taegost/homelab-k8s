@@ -4,10 +4,11 @@
 #
 # WHY THIS EXISTS (PR 92 review findings T10/T14/TG1/3/5/6): the backup
 # script's guarantees -- config guards, atomic publish, size floor,
-# prune-failure-keeps-dump, SIGKILL stranding only the temp -- previously had
-# no re-runnable proof. This harness is that proof. It is wired into
-# .githooks/pre-commit as item 15 and runs whenever the ConfigMap or this
-# file is staged.
+# prune-failure-keeps-dump, SIGKILL stranding only the temp, in-flight temp
+# uniqueness under overlapping runs, prune-listing-failure surfacing --
+# previously had no re-runnable proof. This harness is that proof. It is
+# wired into .githooks/pre-commit as item 15 and runs whenever the ConfigMap
+# or this file is staged.
 #
 # DESIGN:
 #   - Self-contained POSIX sh (runs under dash and bash): no cluster, no
@@ -99,7 +100,10 @@ count_dumps() {
 }
 
 count_tmp() {
-    find "$BDIR" -name '.*.tmp' 2>/dev/null | wc -l
+    # The in-flight temp is a hidden mktemp file (.<db>.<random>, no fixed
+    # suffix). BDIR holds no other dotfiles, so ANY hidden regular file found
+    # here is a stranded temp. -mindepth 1 keeps BDIR itself out of the count.
+    find "$BDIR" -mindepth 1 -type f -name '.*' 2>/dev/null | wc -l
 }
 
 # --- Setup: working dir, extraction, stubs ----------------------------------
@@ -174,6 +178,37 @@ done
 exec /bin/rm -f "$@"
 EOF
 chmod 0755 "$STUBRM/rm"
+
+# ls stub for the prune-listing-failure case: exits 2 without listing,
+# simulating an SMB directory-enumeration error. Scoped to that one case via
+# PATH, exactly like the rm stub above. No delegation needed: within that
+# case the script's only ls call is the prune listing, and the script exits
+# on the listing failure before any later consumer could run.
+STUBLB="$WORK/bin-lsfail"
+mkdir -p "$STUBLB"
+cat > "$STUBLB/ls" <<'EOF'
+#!/bin/sh
+# test stub: simulate a failed directory enumeration (SMB hiccup) -- the
+# exit code a real ls uses for "cannot access".
+exit 2
+EOF
+chmod 0755 "$STUBLB/ls"
+
+# Temp-name collision probe for the overlap case: evaluates the extracted
+# script's TMP assignment TWICE within one shell process. $$ is constant
+# across both evaluations -- exactly the production condition, where `sh`
+# is PID 1 in every backup pod and a $$-based temp name would make two
+# overlapping runs (manual `kubectl create job` beside the nightly Job)
+# target the same in-flight file. Prints the two in-flight paths on
+# separate lines and removes the files it created.
+cat > "$WORK/tmpcollide.sh" <<'EOF'
+DB_NAME="$1"; BACKUP_DIR="$2"; SCRIPT="$3"
+eval "$(grep '^TMP=' "$SCRIPT")"; one=$TMP
+eval "$(grep '^TMP=' "$SCRIPT")"; two=$TMP
+rm -f "$one" "$two"
+printf '%s\n%s\n' "$one" "$two"
+EOF
+chmod 0755 "$WORK/tmpcollide.sh"
 
 # Per-invocation configuration, defaulted for the common (happy) case; each
 # case overrides only what it tests. CFG_DB has no dots or dashes per the
@@ -339,16 +374,65 @@ RUN_PID=$!
 # the kill lands mid-dump, not after publish). Bounded at ~4s.
 i=0
 while [ "$i" -lt 40 ]; do
-    [ -n "$(find "$BDIR" -name '.*.tmp' 2>/dev/null)" ] && break
+    [ "$(count_tmp)" -ge 1 ] && break
     sleep 0.1
     i=$((i + 1))
 done
-[ -n "$(find "$BDIR" -name '.*.tmp' 2>/dev/null)" ] \
+[ "$(count_tmp)" -ge 1 ] \
     || a_fail "stub never created the in-flight temp -- kill was not mid-dump"
 kill -9 "$RUN_PID" 2>/dev/null
 wait "$RUN_PID" 2>/dev/null
 a_eq 0 "$(count_dumps)" "*.dump count after SIGKILL"
 a_eq 1 "$(count_tmp)" "stranded temp count (SIGKILL cannot run the trap)"
+end_case
+
+# --- Case 8: two in-process runs get distinct in-flight temp paths -------------
+
+begin_case "temp name is unique across two runs in one process (PID-1 overlap guard)"
+BDIR="$WORK/c8"; mkdir -p "$BDIR"
+# Runs the tmpcollide helper: evaluates the script's TMP assignment twice in
+# ONE shell, replicating the production collision condition (sh is PID 1 in
+# the pod, so every run shares one $$). A $$-based name yields the SAME path
+# twice -- the bug where two overlapping runs interleave pg_dump writes into
+# one file -- while a mktemp name must differ. This is why the case probes
+# the assignment in one process instead of two child invocations: outside a
+# PID-1 container, two child processes get different $$ values and the old
+# buggy naming would pass undetected.
+"$WORK/tmpcollide.sh" "$CFG_DB" "$BDIR" "$EXTRACTED" > "$WORK/collide.out"
+t1=$(sed -n '1p' "$WORK/collide.out")
+t2=$(sed -n '2p' "$WORK/collide.out")
+[ -n "$t1" ] || a_fail "first evaluation produced no temp path"
+[ -n "$t2" ] || a_fail "second evaluation produced no temp path"
+if [ "$t1" = "$t2" ]; then
+    a_fail "two in-process runs produced the SAME temp path: $t1"
+fi
+case "$t1" in
+    "$BDIR"/."$CFG_DB".*) ;;
+    *) a_fail "temp 1 not a hidden $CFG_DB-prefixed path in BACKUP_DIR: $t1" ;;
+esac
+case "$t2" in
+    "$BDIR"/."$CFG_DB".*) ;;
+    *) a_fail "temp 2 not a hidden $CFG_DB-prefixed path in BACKUP_DIR: $t2" ;;
+esac
+end_case
+
+# --- Case 9: backup-dir listing failure fails the job, dump stays --------------
+
+begin_case "prune listing failure exits 1 and keeps tonight's published dump"
+BDIR="$WORK/c9"; mkdir -p "$BDIR"
+CFG_MAX=14 CFG_MIN=8192 CFG_BYTES=65536 CFG_RC=0 CFG_SLEEP=0
+STUBPATH="$STUBBIN:$STUBLB"
+rc=0; invoke "$LOG" || rc=$?
+STUBPATH="$STUBBIN"
+# The historical masking bug: a swallowed ls failure left the pipeline empty,
+# xargs -r exited 0, and the job printed "Backup OK" with retention never
+# having run. The listing must now fail the job loudly, and the already
+# published dump must survive it.
+a_rc 1 "$rc" "listing failure surfaces"
+a_grep "cannot list" "$LOG" "listing-failure message"
+a_grep "KEPT" "$LOG" "kept-dump notice"
+a_eq 1 "$(count_dumps)" "tonight's published dump still present"
+a_eq 0 "$(count_tmp)" "no stranded temp (publish happened, trap no-ops)"
 end_case
 
 # --- Summary ------------------------------------------------------------------
