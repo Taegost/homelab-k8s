@@ -1,0 +1,126 @@
+# CronJob — librechat-rag-db-backup
+#
+# Nightly pg_dump of this app's CNPG database to the Unraid Backups share.
+# Runs the ONE shared, env-driven backup script from the db-backup-script
+# ConfigMap (apps/postgres/configmap-db-backup-script.yaml) — the per-app
+# environment below is the only configuration; never fork the script for
+# one app. Operator docs (schedule table, retention, restore procedure,
+# manual triggers): docs/postgres-backups.md.
+#
+# Connects to the CNPG replica service (postgres-ro) — never the PgBouncer
+# pooler, which is incompatible with pg_dump's snapshot synchronization.
+# The script ConfigMap's header explains the full rationale, including the
+# hot_standby_feedback coupling that keeps replica reads dump-safe.
+#
+# Deploys to the postgres namespace (explicit below — NOT this app's
+# namespace) so the job can read the app's existing db-credentials Secret
+# there; credentials are never duplicated out of postgres. The file lives
+# in the app dir so all of the app's manifests stay in one place.
+#
+# Runs nightly at 03:45 America/New_York. The slot is deliberately outside
+# 02:00–02:59 ET: that hour does not exist on the America/New_York
+# spring-forward night, and Kubernetes silently skips jobs scheduled inside
+# it once a year. The fleet is staggered 15 minutes apart — check the
+# schedule table in docs/postgres-backups.md before taking a new slot.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: librechat-rag-db-backup
+  namespace: postgres
+spec:
+  schedule: "45 3 * * *"
+  # Without timeZone a Kubernetes CronJob schedule fires in UTC — timeZone
+  # makes the ET slot above fire at ET wall-clock time.
+  timeZone: "America/New_York"
+  # 3/3 rather than the repo CronJob precedent's 1/1 so recent failures
+  # stay inspectable until Issue 90 adds backup-failure alerting.
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  # Never stack a second run beside a live one (manual trigger overlapping
+  # the nightly slot, or a run wedged under the deadline): skip it instead.
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      # A failed run surfaces immediately; the next nightly attempt is the
+      # retry — no partial-retry ambiguity.
+      backoffLimit: 0
+
+      # Deadline lives at the Job level: CronJobSpec has NO
+      # activeDeadlineSeconds field -- placed there, server-side apply
+      # prunes it silently and the bound never exists. A hung run must not
+      # outlive the night: one stalled SMB write blocks pg_dump in
+      # uninterruptible I/O, and an unbounded pod holds its replica
+      # snapshot open -- with hot_standby_feedback=on that pins xmin on
+      # the primary and blocks autovacuum. 3600s is ~10x a normal dump.
+      activeDeadlineSeconds: 3600
+      template:
+        spec:
+          automountServiceAccountToken: false
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          restartPolicy: Never
+          containers:
+            - name: backup
+              # Pinned to exactly match the cluster's
+              # ghcr.io/cloudnative-pg/postgresql:18.3 pin in
+              # apps/postgres/cluster-postgres.yaml — pg_dump must be >= the
+              # server's major version. Any cluster imageName bump MUST bump
+              # these 10 backup-job image tags in the same PR.
+              image: postgres:18.3
+              # Through sh because ConfigMap volumes mount files
+              # non-executable at mode 0644.
+              command:
+                - sh
+                - /scripts/db-backup.sh
+              env:
+                - name: DB_NAME
+                  value: librechat_rag
+                # Filename stamps follow TZ; set so dump filenames read ET
+                # like the schedule (the script relies on the caller's TZ —
+                # unset, the postgres image would stamp UTC, 4-5 hours off).
+                - name: TZ
+                  value: "America/New_York"
+              # Keys username/password — the script maps them to
+              # PGUSER/PGPASSWORD. The Secret lives in postgres (see header).
+              envFrom:
+                - secretRef:
+                    name: librechat-rag-db-credentials
+              # MIN_DUMP_BYTES / MAX_BACKUPS deliberately unset — the script
+              # defaults (size floor 8192, keep 14 dumps) apply. Per-app
+              # retention is tunable later by adding MAX_BACKUPS here.
+              securityContext:
+                # UID/GID 999 = the postgres image's `postgres` user. Image
+                # audit verdict for postgres:18.3: drop ALL, nothing added —
+                # the job only reads the database and writes to the 0777 SMB
+                # mount (noperm/file_mode=0777 on the StorageClass), so no
+                # capability is required.
+                runAsNonRoot: true
+                runAsUser: 999
+                runAsGroup: 999
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+              # Short nightly dumps of small databases.
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              volumeMounts:
+                - name: script
+                  mountPath: /scripts
+                  readOnly: true
+                - name: backups
+                  mountPath: /backups
+          volumes:
+            # Shared backup script (apps/postgres/configmap-db-backup-script.yaml).
+            - name: script
+              configMap:
+                name: db-backup-script
+            - name: backups
+              persistentVolumeClaim:
+                claimName: librechat-rag-db-backups

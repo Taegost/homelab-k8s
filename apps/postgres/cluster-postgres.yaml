@@ -9,9 +9,13 @@
 # data redundancy across nodes — Longhorn is intentionally not used here to
 # avoid double-replication overhead.
 #
-# Backups: WAL archiving and PITR are deferred pending an S3-compatible
-# endpoint being set up. When ready, add a barmanObjectStore block here and
-# re-add the ScheduledBackup manifest. See docs/postgres-runbooks.md.
+# Backups: nightly logical dumps via pg_dump CronJobs are the recovery layer —
+# one CronJob per database (apps/<app>/cronjob-<app>-db-backup.yaml) runs the
+# shared script in configmap-db-backup-script.yaml and writes custom-format
+# dumps to per-app smb-backups PVCs. See docs/postgres-backups.md for the
+# schedule table, retention, and the restore procedure. WAL archiving and PITR
+# (barmanObjectStore + ScheduledBackup) are deferred indefinitely — unnecessary
+# complexity for now; revisit only if point-in-time recovery becomes a real need.
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
@@ -43,6 +47,18 @@ spec:
       # multiplexes all application connections, so Postgres rarely sees
       # more than a handful of real connections at once.
       max_connections: "100"
+
+      # Replica reads must survive long pg_dump scans: the nightly backup
+      # jobs (apps/<app>/cronjob-*-db-backup.yaml) read postgres-ro, and
+      # without this parameter WAL replay on the standby can cancel a long
+      # dump read once max_standby_streaming_delay (default 30s) expires —
+      # "canceling statement due to conflict with recovery" — losing that
+      # night's backup. hot_standby_feedback makes the standby report its
+      # query snapshots to the primary, holding back vacuum cleanup on the
+      # primary while replica queries run. CNPG restarts instances one at a
+      # time when postgresql.parameters change — expect one rolling restart
+      # when this lands.
+      hot_standby_feedback: "on"
 
   affinity:
     # Prefer placing the primary and replica on different nodes, but do not

@@ -1,0 +1,35 @@
+# PersistentVolumeClaim — manyfold-db-backups
+#
+# SMB-backed storage for this app's nightly CNPG pg_dump backup (the
+# cronjob-<app>-db-backup.yaml beside this file), dynamically provisioned by
+# the smb-backups StorageClass. One PVC per app keeps each database's dumps
+# in its own folder on the share.
+#
+# Deploys to the postgres namespace (explicit below — NOT this app's
+# namespace) so the backup CronJob can read the app's existing
+# db-credentials Secret there; credentials are never duplicated out of
+# postgres. The file lives in the app dir so all of the app's manifests
+# stay in one place (same pattern as the WordPress sites' MariaDB CRDs).
+#
+# On Unraid, data is stored at:
+#   /mnt/user/Backups/postgres/manyfold-db-backups/
+# (the smb-backups subDir template is ${pvc.metadata.namespace}/${pvc.metadata.name})
+#
+# The 10Gi request is nominal only: SMB-backed volumes are not pre-allocated
+# and the request is effectively ignored — the real ceiling is the Unraid
+# share's free space. Retention (MAX_BACKUPS, default 14) prunes old dumps.
+#
+# reclaimPolicy is Retain (set on the StorageClass) — deleting this PVC
+# does NOT delete the backup data on Unraid.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: manyfold-db-backups
+  namespace: postgres
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: smb-backups
+  resources:
+    requests:
+      storage: 10Gi

@@ -15,11 +15,11 @@ For disaster recovery (cluster loss, full restore from backup), see [disaster-re
 | Instances | 2 (primary + 1 replica, anti-affinity across nodes) |
 | Storage | `local-path` PVCs — CNPG streaming replication provides redundancy |
 | Connection pooling | PgBouncer via CNPG `Pooler` (transaction mode) |
-| WAL archiving / backups | **Deferred** — will be configured when an S3-compatible endpoint is available |
+| WAL archiving / PITR | **Deferred indefinitely** — nightly logical dumps (pg_dump CronJobs) are the recovery layer; see [postgres-backups.md](postgres-backups.md) |
 | App connection string | `postgres-pooler.postgres.svc.cluster.local:5432` |
 | Direct cluster string | `postgres-rw.postgres.svc.cluster.local:5432` (avoid for normal app use) |
 
-Applications must connect through PgBouncer (`postgres-pooler`), not directly to the cluster. The only exception is applications that use `SET LOCAL`, advisory locks, or `LISTEN/NOTIFY`, which are incompatible with PgBouncer's transaction pooling mode.
+Applications must connect through PgBouncer (`postgres-pooler`), not directly to the cluster. The only exception is applications that use `SET LOCAL`, advisory locks, or `LISTEN/NOTIFY`, which are incompatible with PgBouncer's transaction pooling mode. The nightly backup jobs bypass the pooler for the same reason — they connect directly to the replica service `postgres-ro` (see [postgres-backups.md](postgres-backups.md)); `hot_standby_feedback` is enabled on the Cluster so long replica dump reads are not canceled by WAL replay.
 
 ### Why local-path instead of Longhorn
 
@@ -64,16 +64,11 @@ kubectl get cluster -n postgres
 
 ---
 
-## Enabling backups (deferred)
+## Nightly logical backups
 
-WAL archiving and scheduled base backups require an S3-compatible endpoint. When that is set up:
+Every database on the cluster is backed up nightly by its own `pg_dump` CronJob, writing custom-format dumps to per-app folders on the Unraid `Backups` share. See [postgres-backups.md](postgres-backups.md) for the schedule table, retention tuning, manual triggers, the restore procedure, and the steps for adding a backup to a new app.
 
-1. Add a `barmanObjectStore` block to `apps/postgres/cluster-postgres.yaml` pointing at the endpoint
-2. Create and seal `apps/postgres/secret-backup-credentials.yaml` with the access key and secret
-3. Re-add `apps/postgres/scheduled-backup.yaml` with a `ScheduledBackup` CRD
-4. Update the disaster recovery section in `docs/disaster-recovery.md`
-
-CNPG's barman supports any S3-compatible endpoint via `endpointURL`. Path-style addressing is required for most self-hosted S3 implementations.
+WAL archiving and point-in-time recovery (PITR) via `barmanObjectStore` are **deferred indefinitely** — the nightly dumps are the recovery layer, and WAL archiving is unnecessary complexity for now. Revisit only if point-in-time recovery becomes a real need. (The old enablement checklist — S3 endpoint, `barmanObjectStore` block, `ScheduledBackup` CRD — no longer applies.)
 
 ---
 
@@ -169,7 +164,11 @@ spec:
       - CreateNamespace=true
 ```
 
-**4. Seal the credentials, commit, and sync:**
+**4. Add the app's nightly backup (CronJob + PVC) — as part of adding the database, not after:**
+
+Follow the "Adding a new app" steps in [postgres-backups.md](postgres-backups.md): copy the two backup manifests into `apps/APPNAME/` (both with `namespace: postgres`), set `DB_NAME` (the database from step 1) and the `envFrom` Secret (`APPNAME-db-credentials`, sealed in the next step), and take a free 15-minute schedule slot outside 02:00–02:59 ET. A database without its backup manifests ships with no recovery path.
+
+**5. Seal the credentials, commit, and sync:**
 
 ```bash
 # Create the app namespace and postgres namespace if they don't already exist —

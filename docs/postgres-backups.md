@@ -1,0 +1,213 @@
+# Postgres Nightly Backups
+
+Every database on the shared CNPG Postgres cluster is dumped nightly by its own Kubernetes CronJob and written to the Unraid `Backups` share. This document covers how the mechanism works, the schedule, retention, manual triggers, the restore procedure, and the steps for adding a backup for a new app.
+
+For general Postgres operations (provisioning databases, roles, extensions, migrations), see [postgres-runbooks.md](postgres-runbooks.md). For the full cluster rebuild sequence, see [disaster-recovery.md](disaster-recovery.md).
+
+---
+
+## Architecture
+
+One shared, env-driven backup script runs for all apps; only per-app environment variables and schedules differ.
+
+- **Script:** ConfigMap `db-backup-script` in the `postgres` namespace (`apps/postgres/configmap-db-backup-script.yaml`), key `db-backup.sh`. Each CronJob mounts it at `/scripts` and runs `sh /scripts/db-backup.sh` — through `sh` because ConfigMap volumes mount files non-executable at mode 0644. **Never fork this script for one app** — per-job environment variables are the only knobs.
+- **CronJobs:** one per app, named `<app>-db-backup`, all in the `postgres` namespace. The manifest files live in each app's own directory (`apps/<app>/cronjob-<app>-db-backup.yaml`) so all of an app's manifests stay in one place, with `namespace: postgres` set explicitly.
+- **Job bounds:** every CronJob sets `activeDeadlineSeconds: 3600` (on `jobTemplate.spec` — CronJobSpec has no such field, and a misplaced one is silently pruned on apply) and `concurrencyPolicy: Forbid`. The deadline bounds a hung run — one stalled SMB write blocks `pg_dump` in uninterruptible I/O, and an unbounded pod holds its replica snapshot open; with `hot_standby_feedback=on` that pins xmin on the primary and blocks autovacuum (3600s is ~10x a normal dump). `Forbid` never stacks a second run beside a live one: a manual trigger overlapping the nightly slot (or a run wedged under the deadline) is skipped instead of queued.
+- **Connection target:** the CNPG **replica** service `postgres-ro.postgres.svc.cluster.local:5432` — never the PgBouncer pooler. `pg_dump` is incompatible with PgBouncer's transaction pooling mode (the same exception class as advisory locks — see the pooler notes in [postgres-runbooks.md](postgres-runbooks.md)), and dumping the replica keeps the read load entirely off the primary.
+- **Dump safety on the replica:** `hot_standby_feedback: "on"` is set under `spec.postgresql.parameters` in `apps/postgres/cluster-postgres.yaml`. Without it, WAL replay on the standby can cancel a long dump read ("canceling statement due to conflict with recovery") once `max_standby_streaming_delay` (default 30s) expires — loud in the Job log, but that night's backup silently doesn't happen. The parameter makes the standby report its query snapshots to the primary, holding back vacuum cleanup while replica queries run.
+- **Output:** `pg_dump --format=custom` written to a timestamped `<db>-YYYYMMDD-HHMMSS.dump` file (no gzip pipe — custom format is already zlib-compressed internally, and a gzip pipe would mask `pg_dump`'s exit code behind gzip's). Custom format is also the only format `pg_restore` can restore selectively. The seconds-precision stamp is fixed-width, so lexical filename order is chronological (which the retention prune relies on).
+- **Atomic publish:** the dump never exists under its final `.dump` name until it is complete and verified. Each run writes to a hidden per-invocation temp path (`.<db>.<PID>.tmp` — the leading dot and suffix keep it out of both the `<db>-*.dump` retention glob and restore browsing), checks the size floor against the temp, then promotes it with a single rename within the same directory. A truncated file can therefore never sit under a `.dump` name, and a kill signal the shell cannot trap (SIGKILL from OOM or eviction) strands only the invisible temp — the restore pool never sees a partial dump.
+- **Storage:** one `smb-backups` PVC per app (`apps/<app>/persistentvolumeclaim-<app>-db-backups.yaml`, also `namespace: postgres`), dynamically provisioned onto the Unraid `Backups` share.
+
+Credentials are never duplicated: each job reads the app's **existing** `<app>-db-credentials` Secret in the `postgres` namespace (keys `username`/`password`) via `envFrom`. No app-namespace copy exists or is needed.
+
+---
+
+## Schedule
+
+All times are `America/New_York` (each CronJob sets `timeZone`, and the container env sets `TZ=America/New_York` so dump filename timestamps read ET too). Jobs run 15 minutes apart across the window 01:00–04:15 ET.
+
+| App | DB name (`DB_NAME`) | CronJob | Schedule (ET) | Cron expression | Manifest | Secret (`envFrom`) |
+|---|---|---|---|---|---|---|
+| manyfold | `manyfold` | `manyfold-db-backup` | 01:00 | `0 1 * * *` | `apps/manyfold/cronjob-manyfold-db-backup.yaml` | `manyfold-db-credentials` |
+| authentik | `authentik` | `authentik-db-backup` | 01:15 | `15 1 * * *` | `apps/authentik/cronjob-authentik-db-backup.yaml` | `authentik-db-credentials` |
+| mealie | `mealie` | `mealie-db-backup` | 01:30 | `30 1 * * *` | `apps/mealie/cronjob-mealie-db-backup.yaml` | `mealie-db-credentials` |
+| n8n | `n8n` | `n8n-db-backup` | 01:45 | `45 1 * * *` | `apps/n8n/cronjob-n8n-db-backup.yaml` | `n8n-db-credentials` |
+| firefly3 | `firefly3` | `firefly3-db-backup` | 03:00 | `0 3 * * *` | `apps/firefly3/cronjob-firefly3-db-backup.yaml` | `firefly3-db-credentials` |
+| litellm | `litellm` | `litellm-db-backup` | 03:15 | `15 3 * * *` | `apps/litellm/cronjob-litellm-db-backup.yaml` | `litellm-db-credentials` |
+| open-webui | `open-webui` | `open-webui-db-backup` | 03:30 | `30 3 * * *` | `apps/open-webui/cronjob-open-webui-db-backup.yaml` | `open-webui-db-credentials` |
+| librechat (RAG) | `librechat_rag` | `librechat-rag-db-backup` | 03:45 | `45 3 * * *` | `apps/librechat/cronjob-librechat-rag-db-backup.yaml` | `librechat-rag-db-credentials` |
+| plane | `plane` | `plane-db-backup` | 04:00 | `0 4 * * *` | `apps/plane/cronjob-plane-db-backup.yaml` | `plane-db-credentials` |
+| honcho | `honcho` | `honcho-db-backup` | 04:15 | `15 4 * * *` | `apps/honcho/cronjob-honcho-db-backup.yaml` | `honcho-db-credentials` |
+
+Two things are deliberate in this table:
+
+- **Nothing is scheduled 02:00–02:59 ET.** That hour does not exist on the America/New_York spring-forward night, and Kubernetes silently skips CronJobs scheduled inside it once a year — the job just never fires that night, with no error anywhere. Every schedule is deliberately outside that hour, so the fleet simply stretches 01:00–02:00 and 03:00–04:15 on the DST night.
+- **The librechat job is the one irregular name.** Its CronJob, PVC, secret, and Unraid folder all use `librechat-rag` (hyphenated) because `librechat_rag` is the database name, not the app name. Don't "fix" it — the manifest matches the deployed secret name in the `postgres` namespace.
+
+---
+
+## Unraid layout
+
+Dumps land at:
+
+```
+/mnt/user/Backups/postgres/<app>-db-backups/<db>-YYYYMMDD-HHMMSS.dump
+```
+
+Each app's PVC maps to its own folder via the `smb-backups` StorageClass subDir template (`${pvc.metadata.namespace}/${pvc.metadata.name}`) — e.g. honcho's dumps are in `Backups/postgres/honcho-db-backups/`. Filename timestamps are Eastern Time (the jobs set `TZ=America/New_York`), so what you see browsing the share matches the schedule table above.
+
+The per-app 10Gi PVC requests are nominal only: SMB-backed volumes are not pre-allocated and the request is effectively ignored — the real ceiling is the share's free space, held in check by retention pruning.
+
+---
+
+## Retention and tuning
+
+Configuration is 100% environment; the script never changes per app.
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `DB_NAME` | (required) | Database to dump. A job without it fails immediately. |
+| `username` / `password` | (required) | Via `envFrom` the app's `<app>-db-credentials` Secret; the script maps them to `PGUSER`/`PGPASSWORD`. |
+| `MIN_DUMP_BYTES` | `8192` | Size floor. A dump smaller than this is deleted and the job fails — a "successful" dump of a few hundred bytes means something is wrong (emptied database, auth against the wrong schema). Must be a positive integer **without leading zeros** — rejected outright like `MAX_BACKUPS` (see [the leading-zero guard learning](solutions/logic-errors/posix-shell-arithmetic-leading-zero-guard.md); there the guard also stops the size comparison from erroring inside an `if`-condition, where `set -e` does not fire and every dump would silently pass the floor). |
+| `MAX_BACKUPS` | `14` | Newest dumps to keep per database (≈ two weeks of nightly recovery points). Must be a positive integer **without leading zeros** — the script rejects `00`-style values outright (dash octal arithmetic would corrupt the prune; see [the leading-zero guard learning](solutions/logic-errors/posix-shell-arithmetic-leading-zero-guard.md)). Optional per CronJob — no job sets it initially, so every app uses the default. |
+| `BACKUP_DIR` | `/backups` | Output directory (the job's PVC mount). |
+| `TZ` | (from caller) | Filename timestamp zone — the CronJobs set `America/New_York`. |
+
+**Failure semantics:** the dump never exists under a `.dump` name until it is complete and verified. Every failure path before the publish — `pg_dump` failing, mid-write abort, undersized output, bad credentials — deletes the in-flight temp file before exiting non-zero; the dump becomes visible to retention and restore only via the atomic publish after the size floor passes, so a red job never leaves a partial file that a freshest-filename restore could grab. A prune failure is the one exception that keeps its file: it is a housekeeping error, not a backup error — tonight's published dump is KEPT and the job still fails red so the share problem gets looked at. A green job always means a plausible dump file exists in the folder; a red prune job still means tonight's backup exists. Retained failed-job history (`failedJobsHistoryLimit: 3`) keeps the last few failures inspectable until backup-failure alerting exists (tracked in Issue 90).
+
+---
+
+## Triggering a job manually
+
+```bash
+kubectl create job --from=cronjob/<app>-db-backup -n postgres <job-name>
+```
+
+This is an operational command, like `kubectl rollout restart` — GitOps governs committed manifests, not ephemeral Job objects created by hand. The CronJob is unchanged and the next nightly run proceeds normally. Watch it with:
+
+```bash
+kubectl logs -n postgres -l job-name=<job-name> -f
+```
+
+A successful run prints a summary line: `Backup OK: db=<db> file=... size=...B retained=...`.
+
+---
+
+## Restore procedure
+
+Dumps restore with `pg_restore`. Always restore into a **scratch database** first — never over the live database — verify, and only then decide what happens next.
+
+**Extension-bearing databases need superuser preparation.** `honcho` (pgvector: `vector`, `btree_gin`) and `librechat_rag` (pgvector: `vector`) emit `CREATE EXTENSION` statements in their dumps. The app role cannot run `CREATE EXTENSION` — it is non-superuser by design and there is no way to grant it (see [the pgvector solutions doc](solutions/integration-issues/postgres-pgvector-extension-requires-superuser.md)). In any **fresh** target — a scratch database or a rebuilt cluster — a superuser MUST pre-create the extensions before `pg_restore`, or the restore errors on those statements and exits non-zero even though the rest of the data restored. Plain databases (no extensions) need no preparation.
+
+Worked example — restoring the latest `honcho` dump into a scratch database:
+
+```bash
+# 1. Get a dump. Either grab the newest file from the Unraid share
+#    (Backups/postgres/honcho-db-backups/) or trigger a fresh one:
+kubectl create job --from=cronjob/honcho-db-backup -n postgres honcho-restore-test
+# ...wait for it to complete, then copy the new .dump from Unraid to /tmp locally.
+
+# 2. Create the scratch database as superuser (the app role cannot CREATE DATABASE).
+#    The superuser access pattern is exec into the primary pod as -U postgres —
+#    same convention as docs/postgres-runbooks.md and apps/honcho/README.md.
+kubectl exec -n postgres $(kubectl get pod -n postgres -l role=primary -o jsonpath='{.items[0].metadata.name}') -- \
+  psql -U postgres -c "CREATE DATABASE honcho_restore_test OWNER honcho;"
+
+# 3. Extension-bearing database only: pre-create the extensions as superuser,
+#    in the scratch database, BEFORE pg_restore.
+kubectl exec -n postgres $(kubectl get pod -n postgres -l role=primary -o jsonpath='{.items[0].metadata.name}') -- \
+  psql -U postgres -d honcho_restore_test -c "CREATE EXTENSION vector; CREATE EXTENSION btree_gin;"
+
+# 4. Run a restore pod with the app role's credentials, copy the dump in, restore.
+#    Restore against postgres-rw (the cluster service), not the pooler — the same
+#    connection rule as the migration workflow in docs/postgres-runbooks.md.
+PGPASS=$(kubectl get secret honcho-db-credentials -n postgres -o jsonpath='{.data.password}' | base64 -d)
+kubectl run pg-restore -n postgres --image=postgres:18.3 --restart=Never \
+  --env='PGPASSWORD='"${PGPASS}" -- sleep infinity
+kubectl wait -n postgres --for=condition=Ready pod/pg-restore --timeout=60s
+kubectl cp /tmp/honcho-YYYYMMDD-HHMMSS.dump postgres/pg-restore:/tmp/restore.dump
+kubectl exec -n postgres pg-restore -- env \
+  pg_restore \
+  --host=postgres-rw.postgres.svc.cluster.local \
+  --username=honcho \
+  --dbname=honcho_restore_test \
+  --no-owner \
+  --role=honcho \
+  /tmp/restore.dump
+
+# 5. Sanity-check: list the restored tables, pick a core one, and compare its
+#    row count against the source database.
+kubectl exec -n postgres pg-restore -- psql \
+  --host=postgres-rw.postgres.svc.cluster.local \
+  --username=honcho --dbname=honcho_restore_test \
+  -c "SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY 1;"
+kubectl exec -n postgres pg-restore -- psql \
+  --host=postgres-rw.postgres.svc.cluster.local \
+  --username=honcho --dbname=honcho_restore_test \
+  -c "SELECT COUNT(*) FROM <core-table>;"
+kubectl exec -n postgres $(kubectl get pod -n postgres -l role=primary -o jsonpath='{.items[0].metadata.name}') -- \
+  psql -U postgres -d honcho -c "SELECT COUNT(*) FROM <core-table>;"
+
+# 6. Drop the scratch database and clean up.
+kubectl exec -n postgres $(kubectl get pod -n postgres -l role=primary -o jsonpath='{.items[0].metadata.name}') -- \
+  psql -U postgres -c "DROP DATABASE honcho_restore_test;"
+kubectl delete pod -n postgres pg-restore
+rm /tmp/honcho-YYYYMMDD-HHMMSS.dump
+```
+
+For a real disaster recovery into a rebuilt cluster, the same procedure applies per database: recreate the database and role via ArgoCD (they are declarative — `spec.managed.roles` and the `Database` CRDs), pre-create extensions for `honcho` and `librechat_rag` as superuser, then restore each dump into its database. See the Postgres step in [disaster-recovery.md](disaster-recovery.md).
+
+---
+
+## Upgrading Postgres (version-pin rule)
+
+The 10 backup CronJobs pin `image: postgres:18.3` — an exact major-version match to the cluster's `ghcr.io/cloudnative-pg/postgresql:18.3` pin in `apps/postgres/cluster-postgres.yaml`. `pg_dump` must be **at least the server's major version** to dump reliably, so a client older than the server can silently produce broken dumps.
+
+**Rule: bump the 10 CronJob image tags in the SAME change as the cluster `imageName` bump.** Both pins sit one grep apart:
+
+```bash
+grep -rn "postgres.*:18" apps/postgres/cluster-postgres.yaml apps/*/cronjob-*-db-backup.yaml
+```
+
+---
+
+## Trust boundary (accepted)
+
+Dumps are plaintext on the Unraid `Backups` share. The share uses one shared SMB credential with `noperm`/0777 semantics, so anything that can mount any `smb-backups` volume can read or modify every database's dumps — including Authentik identities and Firefly III financial records.
+
+This boundary is **accepted for the on-NAS copy** — it is the homelab's standard backup share model, and narrowing it was deliberately out of scope. It is NOT acceptable offsite: the future B2 shipper MUST encrypt dumps client-side before upload. pg_dump custom format compresses but never encrypts — nothing in the dump format provides confidentiality.
+
+---
+
+## NetworkPolicy contingency
+
+The `postgres` namespace has no default-deny NetworkPolicy today, so the backup jobs need no egress rules. If `postgres` ever gains a default-deny policy, the backup jobs will need explicit egress rules for **DNS** and **5432** (to reach `postgres-ro`).
+
+SMB writes need nothing: the job pod writes to the mounted PVC filesystem, and the SMB CSI **node plugin** does the actual network I/O to Unraid — the pod itself never speaks SMB.
+
+---
+
+## Adding a new app
+
+Each app's backup is two manifest files copied from an existing app plus one schedule decision. No script changes, ever.
+
+1. **Copy the two manifests** from any existing app into the new app's directory:
+   `persistentvolumeclaim-<app>-db-backups.yaml` and `cronjob-<app>-db-backup.yaml` (e.g. copy honcho's pair). Both set `namespace: postgres` explicitly — keep that, even though the files live in the app's directory.
+2. **Set the app-specific values:** `DB_NAME` (the database created for the app), the `envFrom` Secret name (`<app>-db-credentials` — it must already exist in the `postgres` namespace with keys `username`/`password`, which it does if the database was provisioned per [postgres-runbooks.md](postgres-runbooks.md)), and all resource names (CronJob `<app>-db-backup`, PVC `<app>-db-backups`, volumes/mounts).
+3. **Take the next free 15-minute slot OUTSIDE 02:00–02:59 ET**, within (or extending past) the 01:00–04:15 window. Check the schedule table at the top of this doc for the taken slots; extend past 04:15 if the window is full. **DST rationale, again, because this is the step where it gets violated:** 02:00–02:59 ET does not exist on the America/New_York spring-forward night, and Kubernetes silently skips a job scheduled inside it once a year — no error, just a missing backup. Never schedule in that hour.
+4. **Optionally set `MAX_BACKUPS`** in the job's env to override the 14-dump default (e.g. a high-churn database that should keep more recovery points). `MIN_DUMP_BYTES` also exists if a floor different from 8192 is warranted — rare.
+5. **Add a row to the schedule table** at the top of this document, including the secret name and any naming irregularity.
+
+---
+
+## Post-deploy verification
+
+[Issue 91](https://github.com/Taegost/homelab-k8s/issues/91) tracks the acceptance procedure: manual triggers of all 10 jobs, the wrong-password failure proof, the undersized-floor failure proof, the `honcho` test restore (exercising the superuser extension pre-creation), and the retention check. The dated verification record is appended to this document when complete.
+
+---
+
+## Recovery expectations
+
+- **RPO: up to ~24 hours per database — assuming that night's run succeeded.** Nightly dumps are the recovery layer — a restore loses everything written since that database's last successful nightly dump. A failed run is not retried until the next night, so after a failure the newest dump can be up to ~48 hours old (failed runs surface only via CronJob/Job status until backup-failure alerting exists — Issue 90). WAL archiving / point-in-time recovery remains deferred indefinitely (unnecessary complexity for now — revisit only if point-in-time recovery becomes a real need).
+- **The Unraid NAS is a single failure domain, and it holds the ONLY copies.** Until the offsite B2 shipper exists, losing the NAS loses the backups along with the cluster. Do not treat the presence of nightly dumps as protection against NAS loss.

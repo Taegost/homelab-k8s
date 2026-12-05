@@ -5,9 +5,9 @@ description: Use when about to commit Kubernetes YAML changes in the homelab-k8s
 
 # Homelab Validate
 
-Pre-commit verification for the homelab-k8s GitOps repo. Run before every commit that touches `.yaml` or `.yml` files.
+Pre-commit verification for the homelab-k8s GitOps repo. Run before every commit that touches `.yaml` or `.yml` files, any `tests/` harness, or either content-selecting check script (`cronjob-schedule-check.sh`, `postgres-version-pin-check.sh`).
 
-Scripts live in `scripts/` — run them from the repo root:
+Scripts live in `scripts/` — run them from the repo root. The exception is the repo test suite: three behavior-test harnesses that live in the repo's `tests/` directory (see the last three sections — the pre-commit hook invokes them like the scripts below even though they are not part of this skill):
 
 ```bash
 .claude/skills/homelab-validate/scripts/sync-wave-check.sh
@@ -20,6 +20,11 @@ Scripts live in `scripts/` — run them from the repo root:
 .claude/skills/homelab-validate/scripts/capability-check.sh
 .claude/skills/homelab-validate/scripts/env-check.sh
 .claude/skills/homelab-validate/scripts/smb-iocharset-check.sh
+.claude/skills/homelab-validate/scripts/cronjob-schedule-check.sh
+.claude/skills/homelab-validate/scripts/postgres-version-pin-check.sh
+tests/test-db-backup.sh
+tests/test-cronjob-schedule-check.sh
+tests/test-postgres-version-pin-check.sh
 ```
 
 ---
@@ -186,3 +191,90 @@ Catches SMB storage manifests that mount without `iocharset=utf8`:
 - PersistentVolume with `spec.csi.driver: smb.csi.k8s.io` — the option must be in `spec.mountOptions`. A top-level `mountOptions` on a PV is silently ignored.
 
 Enforcement is kind-aware: each placement rule is checked against the matching kind only. Non-SMB storage manifests (NFS, Longhorn, local-path) are never flagged.
+
+---
+
+## CronJob Schedule Check
+
+**Script:** `scripts/cronjob-schedule-check.sh`
+
+This check runs on every commit touching `.yaml` or `.yml` files. It selects CronJob manifests by staged (index) content (`kind: CronJob`), so file naming cannot bypass it — then re-validates the ENTIRE `apps/` CronJob fleet from the working tree, because the rule below is a fleet invariant, not a per-change rule.
+
+Catches CronJobs scheduled inside the DST spring-forward dead hour:
+
+- On the spring-forward night (second Sunday in March in the US), local time jumps 02:00 → 03:00, so **02:00–02:59 America/New_York does not exist once a year**. Kubernetes silently skips a cron fire whose local time never occurs — no error, no Event, no failed job. A nightly job pinned to hour 2 ET loses one night every year with zero surfacing.
+- **FAIL** when the hour field includes 2 and `spec.timeZone` is `America/New_York` (or its IANA link `US/Eastern`). Minute offsets inside hour 2 do not help — the whole 02:00–02:59 range vanishes. Move the schedule out of hour 2 entirely.
+- **WARN** (non-blocking) for a full-coverage hour field (`*`, `*/1`, `0-23`) in ET — a true hourly job loses nothing material from the skipped fire.
+- **WARN** (non-blocking) for an absent `spec.timeZone` when the hour field includes 2 — the job fires at 02:xx UTC (harmless for DST), but that is rarely what an operator writing "2 AM" meant.
+
+Hour-field expansion supports `*`, `*/n`, `a`, `a-b` (cron-style wrap), `a-b/n`, and comma lists of those; `@`-descriptors (`@hourly`, `@daily`, …) are expanded to their equivalent hour sets. Anything unparseable warns instead of silently passing. Only the ET dead hour is enforced — other timezones' own DST transitions are out of scope.
+
+---
+
+## Postgres Version Pin Check
+
+**Script:** `scripts/postgres-version-pin-check.sh`
+
+This check runs only when `apps/postgres/cluster-postgres.yaml` or any `apps/*/cronjob-*-db-backup.yaml` is staged. On other commits it exits 0 with SKIP. When run manually with nothing staged it operates on the working tree, so it stays human-runnable.
+
+Enforces EXACT version lockstep between the CNPG cluster image and every nightly backup job:
+
+- The version is the tag after the final `:` — `ghcr.io/cloudnative-pg/postgresql:18.3` → `18.3`, `postgres:18.3` → `18.3`.
+- **FAIL** when any backup job's image tag differs from the cluster's `imageName` tag. pg_dump older than the server's major version breaks every nightly dump for that app, with no alerting until a restore is attempted — hence exact equality, not just same-major.
+- **FAIL** on digest-pinned or tagless images — they cannot participate in textual lockstep.
+- The check always evaluates the whole relevant file set (cluster + every backup job), not just the staged ones: staging only the cluster still compares it against all backup jobs, read at their index content. Without a cluster manifest the jobs are compared pairwise, so a half-bumped fleet still fails.
+
+---
+
+## Backup Script Behavior Tests
+
+**Script:** `tests/test-db-backup.sh` (repo `tests/` directory — the suite members outside this skill's `scripts/`)
+
+Item 15 of the pre-commit hook runs all three `tests/test-*.sh` harnesses together as one suite, whenever the backup script ConfigMap, ANY `tests/` harness, or either covered check script (`cronjob-schedule-check.sh`, `postgres-version-pin-check.sh`) is staged. On other commits it exits 0 with SKIP. The harnesses ARE invoked by the pre-commit hook even though they live in `tests/` rather than `.claude/skills/homelab-validate/scripts/` — they are self-contained behavior test suites (their own die()/begin_case/end_case assertion harnesses), not repo-scanning checks, so they belong beside the other test harnesses, not beside the check scripts. Because the hook's YAML-only early exit would never see a `.sh` file, staging any of the non-YAML triggers also runs the full suite.
+
+The harness extracts the shared nightly pg_dump backup script from the ConfigMap YAML block scalar at run time — never a copy-pasted duplicate, so it always tests exactly what is being committed — and runs it under `sh` (mirroring the CronJobs) with stub `pg_dump` (and, for the prune-failure case, stub `rm`) on PATH. No cluster, no database, no python; total runtime is well under a second.
+
+Asserts the script's guarantees end to end:
+
+- `MAX_BACKUPS` guard rejects `0`, `00`, `010`, `09`, `abc` (positive-integer message, exit 1) — leading zeros parse as octal in dash arithmetic and would corrupt the prune.
+- `MIN_DUMP_BYTES` guard rejects `abc`, `00`, `0` — a bad floor would otherwise silently pass every dump from inside an `if` condition, where `set -e` never fires.
+- A pg_dump failure mid-write exits 1 and leaves zero `*.dump` and zero `*.tmp` files (the EXIT trap removes the partial temp).
+- An undersized dump (below the floor) is removed and the job fails with the floor message.
+- Happy path exits 0 with exactly one `*.dump` named at seconds precision (`*-YYYYMMDD-HHMMSS.dump`), zero `*.tmp`, and the `Backup OK:` summary.
+- Retention: 20 seeded old dumps plus `MAX_BACKUPS=14` leaves exactly 14.
+- A prune failure exits 1 but KEEPS tonight's published dump (housekeeping error, not a backup error).
+- SIGKILL mid-dump leaves zero `*.dump` — the shell cannot trap it, so only the disposable dot-tmp file is stranded.
+
+---
+
+## CronJob Schedule Check Tests
+
+**Script:** `tests/test-cronjob-schedule-check.sh` (repo `tests/` directory — shares the suite trigger described above)
+
+Proves the CronJob DST dead-hour check's severity boundaries and hour-expansion matrix. Each case builds a throwaway `git init` fixture repo under `mktemp -d`, stages one CronJob manifest, and runs the check script IN PLACE with cwd = the fixture — the script derives everything from `git rev-parse --show-toplevel` and cwd-relative git commands, so the real repo's index and `apps/` fleet are never read or mutated.
+
+Asserts:
+
+- ET `0 2 * * *` FAILs (exit 1) with the spring-forward message and the remediation hint; `15 1 * * *` PASSes.
+- Comma (`1,2,3`), forward range (`1-5`), and cron wraparound (`22-2` → 22,23,0,1,2) hour fields covering hour 2 all FAIL in ET.
+- `*/12` (hours 0,12) PASSes — a step hour field that skips 2 has no exposure.
+- `US/Eastern` (the IANA link) FAILs at hour 2 exactly like `America/New_York`.
+- Full-coverage hourly ET (`0 * * * *`) and absent `spec.timeZone` at hour 2 WARN only (exit 0) — the severity map is contractual, so every WARN case also asserts no FAIL appears.
+- Unparseable schedules (bad hour token, wrong field count) WARN with "not checked" — never a silent pass.
+- Fleet-scan scoping: an untracked bad CronJob under the fixture's `apps/` fails through the fleet branch with the fixture-relative path named, which doubles as isolation proof — that path can only appear if the scan resolved to the fixture, not the real (clean) fleet.
+
+---
+
+## Postgres Version Pin Check Tests
+
+**Script:** `tests/test-postgres-version-pin-check.sh` (repo `tests/` directory — shares the suite trigger described above)
+
+Proves the version-lockstep check with the same fixture-repo isolation, exercising BOTH production modes: staged mode (fixture files git-added — what the hook validates) and working-tree mode (nothing staged — the documented human-runnable fallback).
+
+Asserts:
+
+- Cluster + 10 backup jobs all at `:18.3` PASS in staged mode, with the summary counting all 10 jobs.
+- One job at `:17.9` among ten FAILs and NAMES the offending file (`apps/<app>/cronjob-<app>-db-backup.yaml`) with both the skewed tag and the reference pin.
+- A digest-pinned cluster `imageName` FAILs with the explicit plain-tag rejection (digests cannot participate in textual lockstep).
+- Without a cluster manifest, uniform jobs PASS pairwise and skewed jobs FAIL pairwise (working-tree mode) — a half-bumped fleet never silently passes.
+- Guard edges: no relevant files at all early-exits PASS; a single job with no cluster passes trivially (the job is its own reference — lockstep is unenforced for a one-job fleet, which is exactly why the cluster manifest matters).
