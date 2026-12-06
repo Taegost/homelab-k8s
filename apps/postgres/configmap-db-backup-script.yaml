@@ -137,7 +137,7 @@ data:
     # anything younger is kept and counted active in the summary. An
     # earlier round also write-probed sub-grace temps (snapshot mtime AND
     # size, sleep 60, re-stat, cull only if both were frozen); that probe
-    # is GONE as of maintainer direction 2026-12-06: a live pg_dump can be
+    # is GONE as of maintainer direction 2026-12-05: a live pg_dump can be
     # write-silent for minutes at a time -- blocked waiting on a table
     # lock, or in the metadata phase before data flows -- so a frozen
     # mtime+size pair proved nothing, and the probe could cull a live

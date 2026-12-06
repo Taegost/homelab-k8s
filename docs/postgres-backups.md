@@ -101,7 +101,7 @@ kubectl logs -n postgres -l job-name=<job-name> -f
 
 A successful run prints a summary line: `Backup OK: db=<db> file=... size=...B retained=...`.
 
-**Manual runs are NOT serialized against the nightly run.** `concurrencyPolicy: Forbid` governs scheduled fires only — a Job created by hand bypasses it entirely, so triggering inside the 01:00–04:15 ET window can stack a second `pg_dump` beside a live one. When exclusivity matters, run the full sequence below: suspend, wait out any active run, trigger under the fixed name `<app>-db-backup-manual`, wait for terminal state, check the result, re-arm, then clean up. The fixed name is deliberate — step 3 (cleanup of a retained Job) and step 8 (delete after inspection) keep it reusable run after run. Every destructive step (3, 7, 8) is wrapped in a shell guard that only acts on a terminal Job, so a pasted block cannot proceed past a failed check — read each STOP line as a hard stop.
+**Manual runs are NOT serialized against the nightly run.** `concurrencyPolicy: Forbid` governs scheduled fires only — a Job created by hand bypasses it entirely, so triggering inside the 01:00–04:15 ET window can stack a second `pg_dump` beside a live one. When exclusivity matters, run the full sequence below: suspend, wait out any active run, trigger under the fixed name `<app>-db-backup-manual`, wait for terminal state, check the result, re-arm, then clean up. The fixed name is deliberate — step 3 (cleanup of a retained Job) and step 8 (delete after inspection) keep it reusable run after run. Every destructive step (3, 7, 8) is wrapped in a shell guard that only acts on a terminal Job — a pasted block still runs line by line, but a failed check makes each guard print STOP and skip its action, so no destructive command can fire on an unverified Job. Read each STOP line as a hard stop.
 
 ```bash
 # 1. Suspend the CronJob so the nightly trigger cannot fire mid-procedure.
@@ -127,16 +127,23 @@ kubectl get pods -n postgres | grep '<app>-db-backup'
 #    empty also occurs before the first Pod is counted and while a Pod
 #    terminates, so it proves nothing. The gate is a TERMINAL condition —
 #    delete only when the jsonpath output contains Complete or Failed.
-#    A NotFound here (no retained Job at all) means nothing to delete:
-#    continue to step 4. Anything else (empty output, Active, an error)
-#    means the Job is not confirmed terminal: do NOT delete — STOP and
+#    A NotFound here (no retained Job at all — the normal first-run case)
+#    means nothing to delete: continue to step 4. Anything else (empty
+#    output, Active, any non-NotFound kubectl error) means the Job is not
+#    confirmed terminal or not readable: do NOT delete — STOP and
 #    investigate before touching anything.
-if ! CONDS=$(kubectl get job <app>-db-backup-manual -n postgres -o jsonpath='{.status.conditions[*].type}'); then
-    echo "No retained <app>-db-backup-manual Job (NotFound) — nothing to delete, continue to step 4."
-else
+#    stderr is captured into $CONDS (2>&1) so the failure branch can tell
+#    a real NotFound from an API/RBAC/network error without a second call —
+#    kubectl's NotFound message is the only failure text that may continue.
+if CONDS=$(kubectl get job <app>-db-backup-manual -n postgres -o jsonpath='{.status.conditions[*].type}' 2>&1); then
     case "$CONDS" in
         *Complete*|*Failed*) kubectl delete job <app>-db-backup-manual -n postgres ;;
         *) echo "STOP: <app>-db-backup-manual not confirmed terminal (conditions: '${CONDS:-none}') — do not delete or proceed; investigate." ;;
+    esac
+else
+    case "$CONDS" in
+        *NotFound*) echo "No retained <app>-db-backup-manual Job — nothing to delete, continue to step 4." ;;
+        *) echo "STOP: cannot read <app>-db-backup-manual — investigate before continuing. kubectl said:"; echo "$CONDS" ;;
     esac
 fi
 

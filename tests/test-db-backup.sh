@@ -493,9 +493,12 @@ BDIR="$WORK/c11"; mkdir -p "$BDIR"
 # grace. Culling must be gated ONLY on the full grace period. This case is
 # the regression pin for the removed write-probe gate (PR 92 review): a
 # live pg_dump can sit write-silent for minutes at a time -- blocked on a
-# table lock -- so a frozen mtime+size proved nothing and any early-cull
-# path (probe, fixed age floor, anything short of grace) would delete this
-# temp and fail here.
+# table lock -- so a frozen mtime+size proved nothing. Pin coverage,
+# stated exactly: the 1800s fixture fails any reintroduced cull threshold
+# AT OR BELOW 30 minutes (the removed probe and its 300s floor, and any
+# similar short floor). A threshold between 30 minutes and the grace
+# would slip past this fixture -- accepted residual; no finite fixture
+# set can pin every threshold short of grace.
 ORPH="$BDIR/.${CFG_DB}.subgracetemp01"
 : > "$ORPH"
 touch -d '30 minutes ago' "$ORPH"
