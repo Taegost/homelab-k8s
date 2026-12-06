@@ -44,3 +44,9 @@ kubeconfig.yaml
 # Misc coding artifacts
 .claude/*
 !.claude/skills/
+
+# Archive files (gz/zip/rar) — ad-hoc dumps and exports (e.g. SQL database
+# dumps saved at the repo root) never belong in git
+*.gz
+*.zip
+*.rar

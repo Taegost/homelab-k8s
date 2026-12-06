@@ -1,12 +1,19 @@
 # CronJob — firefly3-autoimport
 #
-# Triggers the data importer's autoimport endpoint nightly at 2:40 AM.
+# Triggers the data importer's autoimport endpoint nightly at 1:40 AM.
 # The importer reads JSON config + data files from the shared /import volume
 # (firefly3-import PVC, also mounted by the firefly3-importer Deployment)
 # and imports them into Firefly III.
 #
-# Runs 20 minutes before the Firefly III cron (3:00 AM) so SimpleFIN data
-# is ingested before Firefly processes it.
+# 1:40 keeps the import(1:40)→backup(3:00) ordering so imported
+# transactions still land in the same night's dump — SimpleFIN data is
+# ingested before the Firefly III cron (cronjob-firefly3-cron.yaml, 3:00)
+# and the nightly db backup (cronjob-firefly3-db-backup.yaml, 3:00) run.
+#
+# The slot deliberately avoids 02:00–02:59 ET: that hour does not exist on
+# the America/New_York spring-forward night, and Kubernetes silently skips
+# jobs scheduled inside it once a year (a 2:40 schedule would never fire
+# that night).
 #
 # AUTO_IMPORT_SECRET is sourced from sealedsecret-firefly3-importer and
 # appended to the URL as a query parameter to authenticate the request.
@@ -16,7 +23,7 @@ metadata:
   name: firefly3-autoimport
   namespace: firefly3
 spec:
-  schedule: "40 2 * * *"
+  schedule: "40 1 * * *"
   timeZone: "America/New_York"
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 1

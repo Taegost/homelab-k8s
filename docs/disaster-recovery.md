@@ -72,7 +72,24 @@ rm main.key
 
 Follow [`bootstrap/README.md`](../bootstrap/README.md) to deploy MetalLB, Traefik, and ArgoCD in order. Once ArgoCD is running, connect it to this GitHub repository — it will sync all applications automatically from the current state of the `main` branch.
 
-### Step 5 — Verify
+### Step 5 — Restore the Postgres databases
+
+ArgoCD recreates the databases and roles declaratively, but their data comes from the nightly dumps on the Unraid `Backups` share. Restore each database following the procedure in [`docs/postgres-backups.md`](postgres-backups.md) — including the superuser extension pre-creation that extension-bearing databases (`honcho`, `librechat_rag`) require in any fresh target. Do this before the final verification below — Postgres-backed applications may not report `Healthy` until their data is restored.
+
+**Quiesce each application before restoring its database.** Nothing may write to — or create objects in — the target database mid-restore. Per database, in order:
+
+1. Scale the app's Deployment(s) to 0 in the app's namespace (`kubectl scale deployment --all -n <app-namespace> --replicas=0`).
+2. Restore the dump into the empty recreated database.
+3. Verify the restored database directly — in a cluster loss there may be no source left to compare against:
+   - Per-table row counts against a pre-incident baseline, if one was recorded.
+   - Object-count sanity: `psql -c '\dt'` shows the schemas and tables you expect.
+   - An app-level smoke test after scaling back up (step 4) — log in, load a record list.
+   - Only when a live source still exists may row counts be compared directly; expect drift for writes made after the dump was taken.
+4. Scale the application back up.
+
+ArgoCD self-heals scaled-down workloads on its next sync, so either suspend the Application in the ArgoCD UI for the duration of the restore, or accept the re-scale and set replicas back to 0 if ArgoCD syncs first.
+
+### Step 6 — Verify
 
 Check that all applications reach `Synced` / `Healthy` status in the ArgoCD UI. If any application fails to sync due to a `SealedSecret` decryption error, the most likely cause is that the private key restore in Step 3 did not complete correctly. Re-check the controller logs:
 
@@ -92,9 +109,13 @@ NFS-backed volumes (used for large media libraries) are not replicated by Kubern
 
 ## PostgreSQL Recovery
 
-> **Backlog:** WAL archiving and point-in-time recovery (PITR) for the shared Postgres cluster are deferred pending an S3-compatible endpoint being set up. Until that is in place, Postgres has no off-cluster backup — recovery from total cluster loss would require restoring data from application-level sources.
+> Nightly logical backups now exist: every database on the shared Postgres cluster is dumped by its own CronJob to the Unraid `Backups` share. Schedules, retention, and the restore procedure are in [`docs/postgres-backups.md`](postgres-backups.md).
 >
-> When the S3 endpoint is ready, follow the checklist in `docs/postgres-runbooks.md` to enable backups, then return here to document the full restore procedure.
+> WAL archiving and point-in-time recovery (PITR) remain **deferred indefinitely** — the nightly dumps are the recovery layer, and WAL archiving is unnecessary complexity for now.
+>
+> **Accepted RPO: up to ~24 hours per database — assuming that night's run succeeded.** A restore loses everything written since the database's last successful nightly dump. A failed run is not retried until the next night (`backoffLimit: 0` — no same-night re-attempt), so after a failure the newest dump can be up to ~48 hours old; until backup-failure alerting exists (tracked in Issue 90), failed runs surface only via CronJob/Job status.
+>
+> **The NAS holds the only backup copies.** Until the offsite B2 shipper exists, losing the Unraid NAS loses the backups along with the cluster — the nightly dumps are not protection against NAS loss.
 
 ---
 

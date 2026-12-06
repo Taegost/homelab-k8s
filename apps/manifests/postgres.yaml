@@ -1,7 +1,9 @@
 # ArgoCD Application — Shared PostgreSQL Cluster
 #
-# Deploys the CNPG Cluster, PgBouncer Pooler, ScheduledBackup, and sealed
-# credentials for the shared Postgres instance used by all applications.
+# Deploys the CNPG Cluster, PgBouncer Pooler, the shared db-backup script
+# ConfigMap, and sealed credentials for the shared Postgres instance used by
+# all applications. (Per-app backup CronJobs live in each app's directory;
+# see docs/postgres-backups.md.)
 #
 # New per-application databases and roles are added to apps/postgres/ as
 # Database and Role CRDs — ArgoCD picks them up automatically on next sync.

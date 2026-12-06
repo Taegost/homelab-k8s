@@ -1,0 +1,369 @@
+# ConfigMap -- db-backup-script
+#
+# The ONE shared backup script for every nightly CNPG pg_dump CronJob (10
+# databases, all CronJobs in the postgres namespace). Each job mounts this
+# ConfigMap at /scripts and runs `sh /scripts/db-backup.sh` -- through `sh`
+# because ConfigMap volumes mount files non-executable at mode 0644.
+#
+# The CronJob manifests live beside their app's other manifests at
+# apps/<app>/cronjob-<app>-db-backup.yaml. The script is deliberately
+# app-agnostic: per-job environment variables (DB_NAME, MAX_BACKUPS, ...) are
+# the only knobs. Never fork this script for one app.
+#
+# Operator documentation (schedules, retention, restore procedure, manual
+# triggers, new-app steps) lives in docs/postgres-backups.md.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: db-backup-script
+  namespace: postgres
+data:
+  db-backup.sh: |
+    #!/bin/sh
+    # db-backup.sh -- nightly pg_dump backup for ONE CNPG database.
+    #
+    # Shared by all 10 backup CronJobs (apps/<app>/cronjob-<app>-db-backup.yaml,
+    # all in namespace postgres). Each job mounts this ConfigMap at /scripts and
+    # invokes `sh /scripts/db-backup.sh` -- via sh because ConfigMap volumes
+    # mount files 0644 (non-executable). Configuration is 100% environment:
+    #
+    #   DB_NAME           required -- the database to dump
+    #   username/password required -- via envFrom the app's
+    #                     <app>-db-credentials Secret (keys username/password);
+    #                     mapped to PGUSER/PGPASSWORD below
+    #   MIN_DUMP_BYTES    size floor; a smaller dump is deleted and the job
+    #                     fails (default 8192). Positive integer, no leading
+    #                     zeros -- validated like MAX_BACKUPS
+    #   MAX_BACKUPS       newest dumps to keep per database (default 14)
+    #   ORPHAN_GRACE_SECONDS orphan-sweep grace in seconds (default 7200):
+    #                     hidden temps older than this are culled as
+    #                     stranded; anything younger is kept (see the
+    #                     orphan sweep section)
+    #   BACKUP_DIR        output directory (default /backups -- the job's PVC)
+    #   TZ                filename timestamp zone -- the script sets none and
+    #                     relies on the caller; the CronJobs set
+    #                     TZ=America/New_York so stamps read ET like the
+    #                     schedule table
+    #
+    # Failure semantics: every failure path deletes the in-flight temp file
+    # before exiting non-zero -- a green job always means a plausible dump
+    # file exists. Temps stranded by kills the shell cannot trap (SIGKILL
+    # from OOM/eviction) are reclaimed by the orphan sweep at the top of
+    # every subsequent run. The dump becomes visible to retention and
+    # restore only via the atomic publish after the size floor passes; a
+    # prune failure keeps the published dump and fails the job. Operator
+    # docs: docs/postgres-backups.md.
+
+    set -eu
+
+    # --- Configuration ---------------------------------------------------------
+
+    # Without DB_NAME there is nothing to dump -- and worse, an empty name would
+    # produce a file literally named "-YYYYMMDD-HHMMSS.dump" and a prune glob
+    # that could match other databases' files. Die here instead.
+    if [ -z "${DB_NAME:-}" ]; then
+        echo "ERROR: DB_NAME is not set -- each backup job must name its database." >&2
+        exit 1
+    fi
+
+    # ${VAR:-default} treats unset AND empty the same, so a CronJob can set
+    # MAX_BACKUPS: "" and still get the fleet default of 14 (14 nightly dumps
+    # = two weeks of recovery points, per the backup plan's default).
+    BACKUP_DIR="${BACKUP_DIR:-/backups}"
+    MIN_DUMP_BYTES="${MIN_DUMP_BYTES:-8192}"
+    MAX_BACKUPS="${MAX_BACKUPS:-14}"
+
+    # Retention must be a positive integer with no leading zeros. Zero in
+    # any spelling (0, 00, 010...) corrupts the prune arithmetic below:
+    # dash reads leading-zero literals as octal, so $((00 + 1)) is 1 and
+    # the prune's `tail -n +1` feeds EVERY dump -- tonight's included -- to
+    # rm: a green job that silently deletes the entire backup history
+    # (retained=0). Fail the config loudly instead.
+    case "$MAX_BACKUPS" in
+        ''|*[!0-9]*|0*)
+            echo "ERROR: MAX_BACKUPS must be a positive integer (got: '$MAX_BACKUPS')." >&2
+            exit 1
+            ;;
+    esac
+
+    # Same class-rejecting guard for the other operator-supplied number.
+    # A non-numeric or zero/leading-zero MIN_DUMP_BYTES would make the
+    # [ "$FILE_SIZE" -lt "$MIN_DUMP_BYTES" ] test error INSIDE an
+    # if-condition, where set -e does not fire: the floor silently passes
+    # every dump and the job stays green (verified under dash). Reject the
+    # whole class, same as MAX_BACKUPS.
+    case "$MIN_DUMP_BYTES" in
+        ''|*[!0-9]*|0*)
+            echo "ERROR: MIN_DUMP_BYTES must be a positive integer (got: '$MIN_DUMP_BYTES')." >&2
+            exit 1
+            ;;
+    esac
+
+    # Orphan-sweep grace: a hidden temp older than this many seconds is
+    # culled as stranded; anything younger is kept (see the sweep section
+    # below). Default 7200 -- twice the CronJobs' activeDeadlineSeconds
+    # (3600) -- so a run that finished on time never has a temp at the
+    # gate; a Job wedged past its deadline is the residual risk the
+    # heuristic accepts. Same class-rejecting guard as the other two
+    # numbers: a non-numeric or zero/leading-zero value would corrupt the
+    # age comparison the same way a leading-zero MAX_BACKUPS corrupts the
+    # prune arithmetic (dash octal). Reject the whole class, loudly,
+    # before anything runs.
+    ORPHAN_GRACE_SECONDS="${ORPHAN_GRACE_SECONDS:-7200}"
+
+    case "$ORPHAN_GRACE_SECONDS" in
+        ''|*[!0-9]*|0*)
+            echo "ERROR: ORPHAN_GRACE_SECONDS must be a positive integer (got: '$ORPHAN_GRACE_SECONDS')." >&2
+            exit 1
+            ;;
+    esac
+
+    # --- Orphan sweep -------------------------------------------------------------
+
+    # SIGKILL (OOM kill, eviction, node loss) gives the shell no chance to
+    # run the EXIT trap, so the killed run's hidden mktemp file is stranded
+    # on the SMB share forever: retention never matches it (leading dot, no
+    # .dump suffix) and nothing else reclaims it. This sweep reclaims those
+    # orphans on every run. It sits BEFORE the credentials check because it
+    # is pure housekeeping that must never depend on database connectivity,
+    # and before mktemp creates this run's own temp -- so the sweep can
+    # never touch its own in-flight file.
+    #
+    # Scope: hidden temps matching .<DB_NAME>.* ONLY. Never another
+    # database's temps (the name gate makes that explicit even though each
+    # job has its own share folder), and never published *.dump files.
+    #
+    # Single gate: age >= ORPHAN_GRACE_SECONDS -> cull (rm -f, logged);
+    # anything younger is kept and counted active in the summary. An
+    # earlier round also write-probed sub-grace temps (snapshot mtime AND
+    # size, sleep 60, re-stat, cull only if both were frozen); that probe
+    # is GONE as of maintainer direction 2026-12-05: a live pg_dump can be
+    # write-silent for minutes at a time -- blocked waiting on a table
+    # lock, or in the metadata phase before data flows -- so a frozen
+    # mtime+size pair proved nothing, and the probe could cull a live
+    # writer's temp and fail that run's publish. Age past grace is the
+    # only cull signal now.
+    #
+    # Fail-safe by design: a listing or stat failure (SMB hiccup) skips or
+    # stops the sweep with a WARN and the backup continues -- housekeeping
+    # must never block a backup, and nothing is deleted on uncertainty. A
+    # refused unlink is logged and the temp is left for the next run.
+    #
+    # Limits, stated honestly: past-grace culling is a heuristic, not
+    # proof the writer is dead. A Job wedged in uninterruptible I/O (D
+    # state on a stalled SMB write) can outlive its activeDeadlineSeconds,
+    # so grace (default 7200 = twice the 3600s deadline) is an assumption
+    # of stranding, not evidence -- a temp past grace is ASSUMED stranded.
+    # mktemp uniqueness (see the TMP comment below) prevents name
+    # collisions between overlapping runs, but it does NOT protect a live
+    # run's temp from this sweep -- only the grace margin does that, and
+    # only heuristically. No cross-node mutual exclusion exists in shell +
+    # SMB -- flock would be client-kernel-local.
+    NOW_S=$(date +%s)
+    CULLED=0
+    KEPT=0
+    if SWEEP_LISTING=$(ls -1a "$BACKUP_DIR"); then
+        for CAND in $SWEEP_LISTING; do
+            # Name gate: this database's hidden temps only (see section
+            # comment). Everything else in the listing is skipped. mktemp
+            # names are alphanumeric, so the unquoted word split and the
+            # case pattern are both safe.
+            case "$CAND" in
+                ."$DB_NAME".*) ;;
+                *) continue ;;
+            esac
+            # A listed temp can vanish mid-sweep (its own run published it
+            # between listing and stat). Same response as an SMB error:
+            # stop the sweep, leave whatever remains for the next run.
+            if ! CAND_MT=$(stat -c '%Y' "$BACKUP_DIR/$CAND"); then
+                echo "WARN: orphan sweep stopped for $DB_NAME -- cannot stat $BACKUP_DIR/$CAND; remaining temps left in place." >&2
+                break
+            fi
+            # A future mtime (clock skew) yields a negative age, which is
+            # never >= grace: the safe side of the comparison -- kept.
+            CAND_AGE=$((NOW_S - CAND_MT))
+            if [ "$CAND_AGE" -ge "$ORPHAN_GRACE_SECONDS" ]; then
+                if rm -f "$BACKUP_DIR/$CAND"; then
+                    echo "Orphan sweep: culled stranded temp $BACKUP_DIR/$CAND (age ${CAND_AGE}s >= grace ${ORPHAN_GRACE_SECONDS}s)"
+                    CULLED=$((CULLED + 1))
+                else
+                    echo "WARN: orphan sweep could not remove $BACKUP_DIR/$CAND -- left in place, will retry next run." >&2
+                    KEPT=$((KEPT + 1))
+                fi
+            else
+                # Under grace: presumptively a live run's temp -- kept,
+                # but still counted as active in the summary line.
+                KEPT=$((KEPT + 1))
+            fi
+        done
+        echo "Orphan sweep ($DB_NAME): culled=$CULLED orphaned temp(s), kept=$KEPT active"
+    else
+        echo "WARN: orphan sweep skipped for $DB_NAME -- cannot list $BACKUP_DIR; backup continues, stranded temps (if any) stay for a later run." >&2
+    fi
+
+    # --- Database connection ---------------------------------------------------
+
+    # Credentials come from envFrom (<app>-db-credentials Secret in the
+    # postgres namespace, keys username/password -- lowercase env var names
+    # are legal in POSIX sh). They are mapped, not renamed, because pg_dump
+    # speaks PGUSER/PGPASSWORD. An empty value means the sealed secret was
+    # never filled in -- say so instead of letting auth fail cryptically.
+    if [ -z "${username:-}" ] || [ -z "${password:-}" ]; then
+        echo "ERROR: username/password missing or empty -- check the job's envFrom points at the app's <app>-db-credentials Secret (namespace postgres)." >&2
+        exit 1
+    fi
+    export PGUSER="$username"
+    export PGPASSWORD="$password"
+
+    # Connect to the CNPG *replica* service (postgres-ro), deliberately NOT
+    # the PgBouncer pooler, for two reasons:
+    # 1. pg_dump is incompatible with PgBouncer transaction pooling -- the
+    #    pooler hands server connections back between transactions, which
+    #    breaks pg_dump's snapshot and sequence synchronization
+    #    (docs/postgres-runbooks.md documents this pooler-exception class).
+    # 2. Dumping the replica keeps the read load off the primary entirely.
+    # Replica reads are made dump-safe by hot_standby_feedback=on on the
+    # Cluster (apps/postgres/cluster-postgres.yaml): without it, WAL replay
+    # on the standby can cancel a long dump read ("canceling statement due
+    # to conflict with recovery") once max_standby_streaming_delay
+    # (default 30s) expires -- loud, but that night's backup is lost.
+    export PGHOST=postgres-ro.postgres.svc.cluster.local
+    export PGPORT=5432
+
+    # --- Dump -------------------------------------------------------------------
+
+    # Filename stamps come from `date`, which follows TZ. The script never
+    # sets a timezone -- it RELIES on the caller's TZ (all backup CronJobs set
+    # TZ=America/New_York so stamps read ET like the schedule and Unraid
+    # browsing; an unset TZ would render UTC stamps, 4-5 hours off).
+    # Seconds precision keeps the stamp fixed-width so lexical order IS
+    # chronological; two runs finishing within the same second both hold
+    # complete verified dumps (each wrote its own mktemp temp, below -- last
+    # rename wins, never a truncation).
+    FILE="$BACKUP_DIR/${DB_NAME}-$(date +%Y%m%d-%H%M%S).dump"
+
+    # Per-invocation in-flight path: mktemp generates a hidden, unique name
+    # per run. Hidden (leading dot) so it never matches the
+    # "${DB_NAME}-*.dump" retention glob and is never a restore candidate;
+    # unique so two overlapping runs cannot share one file. Uniqueness is
+    # NOT cosmetic: in the pod, `sh` runs as PID 1, so a $$-based name would
+    # be identical in EVERY run -- and concurrencyPolicy cannot block a
+    # hand-created Job (kubectl create job --from), so a manual run beside
+    # the nightly one would interleave two pg_dump writes into a single file
+    # and publish a corrupt dump whose byte count still passes the floor.
+    # mktemp creates the file 0600; the chmod restores 0644 so the published
+    # dump keeps today's browse mode on the SMB share (pg_dump's own --file
+    # write yields 0644 under umask 022). A kill signal the shell cannot
+    # trap (SIGKILL from OOM/eviction) strands only this disposable file.
+    # mktemp failure (unwritable dir) aborts via set -e -- nothing was
+    # created, so there is nothing to clean up.
+    TMP=$(mktemp "$BACKUP_DIR/.${DB_NAME}.XXXXXXXXXX")
+    chmod 0644 "$TMP"
+
+    # Failure-path cleanup: a truncated dump must never enter the restore
+    # pool. Any non-zero exit from here on -- pg_dump failing, undersized
+    # output -- fires this trap, removes the in-flight temp, and lets the
+    # shell keep the original exit code. After the atomic mv publishes the
+    # dump, a later failure (prune error) must NOT remove tonight's verified
+    # recovery point -- the [ -f "$TMP" ] guard is false post-publish, so
+    # the trap no-ops.
+    on_exit() {
+        rc=$?
+        if [ "$rc" -ne 0 ] && [ -f "$TMP" ]; then
+            rm -f "$TMP"
+            echo "ERROR: backup failed (rc=$rc) -- removed partial dump $TMP" >&2
+        fi
+    }
+    trap on_exit EXIT
+
+    # --format=custom: pg_dump's own container format, already zlib-compressed
+    # internally and the only format pg_restore can consume selectively.
+    # gzip is deliberately NOT wrapped around this: the dump is already
+    # compressed (double compression burns CPU nightly for ~zero gain), and a
+    # gzip pipe would mask pg_dump's exit code behind gzip's -- the direct
+    # --file= write keeps failure detection exact.
+    pg_dump --format=custom --file="$TMP" "$DB_NAME"
+
+    # --- Verify -----------------------------------------------------------------
+
+    # Size floor: a "successful" dump that is suspiciously small (auth landed
+    # on an empty schema, an emptied database) must not enter the restore
+    # pool. Fail loud, naming the floor AND the actual size. pg_dump failures
+    # never reach this line -- set -e aborts first and the EXIT trap above
+    # already removed the partial temp file.
+    FILE_SIZE=$(wc -c < "$TMP")
+    if [ "$FILE_SIZE" -lt "$MIN_DUMP_BYTES" ]; then
+        rm -f "$TMP"
+        echo "ERROR: dump for $DB_NAME is $FILE_SIZE bytes -- below the MIN_DUMP_BYTES floor ($MIN_DUMP_BYTES); removed, failing." >&2
+        exit 1
+    fi
+
+    # Atomic promotion: rename(2) within the same directory. Until this
+    # line the restore pool has never seen the file; after it, the file is
+    # complete and size-verified. No window exists where a *.dump name
+    # holds a partial write.
+    mv "$TMP" "$FILE"
+
+    # --- Prune ------------------------------------------------------------------
+
+    # Keep only the newest MAX_BACKUPS dumps for THIS database. Each app has
+    # its own PVC folder, but the glob is still scoped to "${DB_NAME}-*" so
+    # files belonging to any other database name are never matched or deleted.
+    #
+    # The LISTING is captured separately from the DELETE so a failed
+    # enumeration cannot masquerade as an empty backlog. In the old
+    # one-pipeline form, a failing `ls` (SMB hiccup mid-walk) was hidden by
+    # 2>/dev/null, the rest of the pipeline saw empty input, `xargs -r`
+    # exited 0, and the job printed "Backup OK" with retention never having
+    # run. Now a failed listing is a loud red job, and there is no stderr
+    # redirect: the underlying ls error text belongs in the job log next to
+    # this message. A no-match listing (ls's other failure mode) cannot
+    # happen here -- tonight's dump was already published above under set -e,
+    # so the glob always matches at least that one file.
+    #
+    # Why lexical sort works: the timestamp is fixed-width and zero-padded
+    # (YYYYMMDD-HHMMSS), so descending lexical order IS newest-first. `tail
+    # -n +$((MAX_BACKUPS + 1))` then yields exactly the surplus to delete.
+    # `xargs -r` remains load-bearing behind the (defensive, see below)
+    # empty guard -- bare `xargs rm` exits non-zero on an empty list -- and
+    # the tr/xargs -0 hop keeps the handoff NUL-delimited so filenames can't
+    # be mis-split. The delete keeps its own failure branch: a refused
+    # unlink is a different fault than a failed enumeration, but both must
+    # fail the job.
+    #
+    # A prune failure is a housekeeping error, not a backup error -- keep
+    # the published dump, exit red so it is visible.
+    LISTING=$(ls -1 "$BACKUP_DIR"/"$DB_NAME"-*.dump) || {
+        echo "ERROR: cannot list $BACKUP_DIR for retention ($DB_NAME) -- tonight's dump $FILE is KEPT; check the share and prune manually." >&2
+        exit 1
+    }
+    # The empty guard is defensive: with tonight's dump always present it is
+    # unreachable, but an empty LISTING must never reach the pipeline as a
+    # blank line for rm to chew on.
+    if [ -n "$LISTING" ]; then
+        if ! printf '%s\n' "$LISTING" |
+            sort -r |
+            tail -n +"$((MAX_BACKUPS + 1))" |
+            tr '\n' '\0' |
+            xargs -0 -r rm -f
+        then
+            echo "ERROR: retention prune failed for $DB_NAME -- tonight's dump $FILE is KEPT; check the share and prune manually." >&2
+            exit 1
+        fi
+    fi
+
+    # --- Done -------------------------------------------------------------------
+
+    # Retained count AFTER the prune (includes tonight's dump) for the
+    # summary. Same separation as the prune listing above: in the old form
+    # (`ls | wc -l`) the pipeline's exit status was wc's, so a failed
+    # enumeration was quietly reported as retained=0 on an otherwise green
+    # job. Re-listed after the prune -- LISTING above was the pre-prune
+    # snapshot.
+    LISTING=$(ls -1 "$BACKUP_DIR"/"$DB_NAME"-*.dump) || {
+        echo "ERROR: cannot list $BACKUP_DIR for retention ($DB_NAME) -- tonight's dump $FILE is KEPT; check the share and prune manually." >&2
+        exit 1
+    }
+    RETAINED=$(printf '%s\n' "$LISTING" | wc -l)
+
+    echo "Backup OK: db=$DB_NAME file=$FILE size=${FILE_SIZE}B retained=$RETAINED"
