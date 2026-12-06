@@ -320,8 +320,16 @@ mkcluster "ghcr.io/cloudnative-pg/postgresql:18.3"
 mkjob "app01" "postgres:18.3"
 # A tracked baseline is required -- the deletion must be of a COMMITTED file
 # to be invisible to the staged diff while still present in the index.
+# commit.gpgsign=false and an empty core.hooksPath stop an inherited global
+# git config (signed commits, a repo hook runner) from failing this commit;
+# without them the failure is silent -- the harness runs under set -u, NOT
+# set -e -- and the job file stays a STAGED ADDITION, so the checker finds
+# it through the staged diff and case 8 passes even with the git ls-files
+# inventory removed, leaving the regression this case pins unpinned
+# (PR 92 review, finding R6). `|| die` is the backstop for any config we
+# did not anticipate: fail loudly rather than test nothing.
 stage_all
-git -C "$FIX" -c user.email=harness@example.invalid -c user.name=harness commit -qm base
+git -C "$FIX" -c user.email=harness@example.invalid -c user.name=harness -c commit.gpgsign=false -c core.hooksPath= commit -qm base || die "baseline commit failed in $FIX"
 # Half-applied bump: cluster tag staged; job deleted from the working tree,
 # deletion NOT staged (index still holds the old-tag copy).
 sed -i 's/:18.3/:18.4/' "$FIX/apps/postgres/cluster-postgres.yaml"

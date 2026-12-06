@@ -45,7 +45,7 @@
 #
 # Usage: ./tests/test-cronjob-schedule-check.sh   (the pre-commit hook
 #        invokes it as `bash tests/test-cronjob-schedule-check.sh`)
-# Runtime budget: ~4 seconds on one core (16 fixture repos).
+# Runtime budget: ~5 seconds on one core (19 fixture repos).
 
 set -u
 
@@ -300,6 +300,30 @@ for bad in "0 foo * * *" "0 2 * *"; do
     a_grep "WARN" "$LOG" "schedule '$bad'"
     a_grep "not checked" "$LOG" "schedule '$bad'"
     a_not_grep "FAIL" "$LOG" "schedule '$bad'"
+done
+end_case
+
+# --- Case 10b: out-of-range hour values WARN, never silently pass --------------
+
+# Hour values above 23 are invalid cron and robfig/cron v3 (Kubernetes'
+# parser) rejects them, but expand_hours used to accept them silently:
+# bare "24" collapsed to hour 0 via the final `h % 24`, stepped "24/1"
+# expanded to the EMPTY set (range(24, 24, 1)), and range "0-24" wrapped
+# 24 back into hour 0 — all three then PASSED "no hour-2 exposure"
+# without ever being flagged (PR 92 review, finding R1). Each must take
+# the documented unparseable path: exit 0 (non-blocking) with the
+# "not checked" WARN, and NEVER a silent pass. The "no hour-2 exposure"
+# inverse needle is the regression pin — it is exactly what the old bug
+# printed.
+begin_case "out-of-range hours (24, 24/1, 0-24) WARN 'not checked', never silently pass"
+for bad in "0 24 * * *" "0 24/1 * * *" "0 0-24 * * *"; do
+    mkfixture "$bad" "America/New_York" "test-out-of-range"
+    run_check
+    a_rc 0 "$CHECK_RC" "schedule '$bad' is non-blocking"
+    a_grep "WARN" "$LOG" "schedule '$bad'"
+    a_grep "not checked" "$LOG" "schedule '$bad'"
+    a_not_grep "FAIL" "$LOG" "schedule '$bad'"
+    a_not_grep "no hour-2 exposure" "$LOG" "schedule '$bad' (silent pass)"
 done
 end_case
 

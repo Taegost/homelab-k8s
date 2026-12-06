@@ -56,9 +56,15 @@ def expand_hours(field):
     # '*/n', 'a', 'a/n', 'a-b' (with cron-style wrap-around), 'a-b/n', and
     # any comma list of those. 'a/n' is an OPEN range, not the single hour
     # 'a': robfig/cron v3 (Kubernetes' parser) reads N/step as N-max/step,
-    # so '0/2' fires at 0,2,...,22. Raises ValueError on anything
-    # unparseable (step 0, name token, empty list element) so the caller
-    # can WARN instead of silently passing an unknown field.
+    # so '0/2' fires at 0,2,...,22. Hour values — bare/stepped single
+    # numbers AND both range endpoints — must be within 0-23 (robfig
+    # rejects anything else): without this check "24" silently collapsed
+    # to hour 0 via the h % 24 below, "24/1" expanded to the empty set
+    # (range(24, 24, 1)), and "0-24" wrapped 24 back into hour 0 — all
+    # then PASSED "no hour-2 exposure" instead of being flagged (PR 92
+    # review, finding R1). Raises ValueError on anything unparseable
+    # (step 0, out-of-range hour, name token, empty list element) so the
+    # caller can WARN instead of silently passing an unknown field.
     hours = set()
     for tok in field.split(','):
         tok = tok.strip()
@@ -77,17 +83,22 @@ def expand_hours(field):
         elif '-' in tok:
             a, b = tok.split('-', 1)
             a, b = int(a), int(b)
+            if not (0 <= a <= 23 and 0 <= b <= 23):
+                raise ValueError('range endpoint outside 0-23')
             if a <= b:
                 rng = list(range(a, b + 1))[::step]
             else:
                 # Cron ranges may wrap: 22-2 means 22,23,0,1,2
                 rng = (list(range(a, 24)) + list(range(0, b + 1)))[::step]
         else:
+            n = int(tok)
+            if not (0 <= n <= 23):
+                raise ValueError('hour outside 0-23')
             # Single number. A step makes it open-ended: robfig/cron v3
             # (which Kubernetes uses) parses "N/step" as the range
             # N-max/step, so "0/2" fires at 0,2,4,...,22 and CAN hit the
             # dead hour — only a bare "5" is exactly {5}.
-            rng = range(int(tok), 24, step) if stepped else [int(tok)]
+            rng = range(n, 24, step) if stepped else [n]
         for h in rng:
             hours.add(h % 24)
     return hours
