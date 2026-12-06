@@ -278,13 +278,13 @@ end_case
 
 # --- Case 3: pg_dump failure removes the partial temp, publishes nothing ------
 
-begin_case "pg_dump failure exits 1 and leaves no *.dump and no *.tmp"
+begin_case "pg_dump failure exits 1 and leaves no *.dump and no hidden temp"
 BDIR="$WORK/c3"; mkdir -p "$BDIR"
 CFG_MAX=14 CFG_MIN=8192 CFG_BYTES=100 CFG_RC=1 CFG_SLEEP=0
 rc=0; invoke "$LOG" || rc=$?
 a_rc 1 "$rc" "pg_dump rc=1 propagates"
 a_eq 0 "$(count_dumps)" "*.dump count"
-a_eq 0 "$(count_tmp)" "*.tmp count"
+a_eq 0 "$(count_tmp)" "hidden temp count"
 a_grep "removed partial dump" "$LOG" "EXIT trap cleanup message"
 end_case
 
@@ -296,7 +296,7 @@ CFG_MAX=14 CFG_MIN=8192 CFG_BYTES=10 CFG_RC=0 CFG_SLEEP=0
 rc=0; invoke "$LOG" || rc=$?
 a_rc 1 "$rc" "undersized dump"
 a_eq 0 "$(count_dumps)" "*.dump count"
-a_eq 0 "$(count_tmp)" "*.tmp count"
+a_eq 0 "$(count_tmp)" "hidden temp count"
 a_grep "below the MIN_DUMP_BYTES floor" "$LOG" "size-floor message"
 end_case
 
@@ -308,7 +308,7 @@ CFG_MAX=14 CFG_MIN=8192 CFG_BYTES=65536 CFG_RC=0 CFG_SLEEP=0
 rc=0; invoke "$LOG" || rc=$?
 a_rc 0 "$rc" "happy path"
 a_eq 1 "$(count_dumps)" "*.dump count"
-a_eq 0 "$(count_tmp)" "*.tmp count"
+a_eq 0 "$(count_tmp)" "hidden temp count"
 a_grep "Backup OK:" "$LOG" "success summary"
 name=$(ls -1 "$BDIR" | grep '\.dump$')
 case "$name" in
@@ -340,7 +340,7 @@ rc=0; invoke "$LOG" || rc=$?
 STUBPATH="$STUBBIN"
 a_rc 1 "$rc" "prune failure surfaces"
 a_eq 21 "$(count_dumps)" "tonight's dump + all 20 seeded dumps still present"
-a_eq 0 "$(count_tmp)" "*.tmp count"
+a_eq 0 "$(count_tmp)" "hidden temp count"
 a_grep "retention prune failed" "$LOG" "prune-failure message"
 today=$(TZ=UTC date +%Y%m%d)
 newest=$(ls -1 "$BDIR" | grep '\.dump$' | sort | tail -n 1)
