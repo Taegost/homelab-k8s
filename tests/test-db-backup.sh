@@ -25,7 +25,11 @@
 #     sleep are all env-configurable (PGDUMP_BYTES / PGDUMP_RC /
 #     PGDUMP_SLEEP). The prune-failure case additionally stubs rm -- from a
 #     second PATH dir so only that case sees it -- refusing exactly the
-#     seeded old dumps and delegating everything else to /bin/rm.
+#     seeded old dumps and delegating everything else to /bin/rm. The
+#     orphan-sweep cases use two more case-scoped PATH dirs the same way:
+#     a sleep stub that records each probe pause (and can re-touch a file
+#     to emulate a live writer) and an ls stub that fails only the sweep's
+#     `ls -1a` listing while delegating the prune listings to /bin/ls.
 #   - Every case runs the extracted script via `sh`, mirroring production
 #     (`sh /scripts/db-backup.sh` -- ConfigMap volumes mount files 0644,
 #     non-executable).
@@ -194,6 +198,44 @@ exit 2
 EOF
 chmod 0755 "$STUBLB/ls"
 
+# sleep stub for the orphan-sweep probe cases: records one line per
+# invocation (the requested seconds) to SLEEP_LOG and returns immediately,
+# so a probe costs zero real wall time. SLEEP_TOUCH re-stamps a file's
+# mtime and SLEEP_APPEND appends a byte -- either one makes the probe's
+# re-stat see a moved indicator, which is how the probe-live case emulates
+# a writer without waiting for real time to pass (see case 13). SLEEP_LOG
+# is hard-required so a case that forgot it fails loudly instead of
+# passing silently with no probe record at all.
+STUBSL="$WORK/bin-sweepsleep"
+mkdir -p "$STUBSL"
+cat > "$STUBSL/sleep" <<'EOF'
+#!/bin/sh
+[ -n "${SLEEP_LOG:-}" ] || { echo "SLEEP_LOG not set" >&2; exit 9; }
+printf '%s\n' "$*" >> "$SLEEP_LOG"
+[ -z "${SLEEP_TOUCH:-}" ] || touch "$SLEEP_TOUCH"
+[ -z "${SLEEP_APPEND:-}" ] || echo x >> "$SLEEP_APPEND"
+exit 0
+EOF
+chmod 0755 "$STUBSL/sleep"
+
+# ls stub for the sweep-listing-failure case: fails ONLY the orphan sweep's
+# listing -- the script's sole `ls -1a` call, whose -a flag no prune listing
+# carries -- and delegates every other shape to the real /bin/ls, so the
+# sweep is skipped while the backup still runs to publication (exactly the
+# production fail-safe under test).
+STUBLS="$WORK/bin-lssweepfail"
+mkdir -p "$STUBLS"
+cat > "$STUBLS/ls" <<'EOF'
+#!/bin/sh
+for a in "$@"; do
+    case "$a" in
+        -a|-1a) exit 2 ;;
+    esac
+done
+exec /bin/ls "$@"
+EOF
+chmod 0755 "$STUBLS/ls"
+
 # Temp-name collision probe for the overlap case: evaluates the extracted
 # script's TMP assignment TWICE within one shell process. $$ is constant
 # across both evaluations -- exactly the production condition, where `sh`
@@ -216,6 +258,7 @@ chmod 0755 "$WORK/tmpcollide.sh"
 CFG_DB=testdb
 CFG_MAX=14
 CFG_MIN=8192
+CFG_GRACE=7200
 CFG_BYTES=65536
 CFG_RC=0
 CFG_SLEEP=0
@@ -231,7 +274,7 @@ invoke() {
     username=testuser password=testpass \
     BACKUP_DIR="$BDIR" \
     TZ=UTC \
-    MAX_BACKUPS="$CFG_MAX" MIN_DUMP_BYTES="$CFG_MIN" \
+    MAX_BACKUPS="$CFG_MAX" MIN_DUMP_BYTES="$CFG_MIN" ORPHAN_GRACE_SECONDS="$CFG_GRACE" \
     PGDUMP_BYTES="$CFG_BYTES" PGDUMP_RC="$CFG_RC" PGDUMP_SLEEP="$CFG_SLEEP" \
     sh "$EXTRACTED" >"$LOG" 2>&1
 }
@@ -433,6 +476,164 @@ a_grep "cannot list" "$LOG" "listing-failure message"
 a_grep "KEPT" "$LOG" "kept-dump notice"
 a_eq 1 "$(count_dumps)" "tonight's published dump still present"
 a_eq 0 "$(count_tmp)" "no stranded temp (publish happened, trap no-ops)"
+end_case
+
+# --- Case 10: gate-1 grace culls an old orphan, backup still publishes --------
+
+begin_case "orphan temp aged past grace is culled and the backup still publishes"
+BDIR="$WORK/c10"; mkdir -p "$BDIR"
+# Stranded-orphan fixture: a hidden temp in this DB's namespace with an
+# mtime three days back -- far past the default 7200s grace, so gate 1
+# fires with no probe (this is the SIGKILL-stranded shape from case 7).
+ORPH="$BDIR/.${CFG_DB}.deadtemp01"
+: > "$ORPH"
+touch -d '3 days ago' "$ORPH"
+CFG_MAX=14 CFG_MIN=8192 CFG_GRACE=7200 CFG_BYTES=65536 CFG_RC=0 CFG_SLEEP=0
+rc=0; invoke "$LOG" || rc=$?
+a_rc 0 "$rc" "run with stranded old temp"
+a_eq 1 "$(count_dumps)" "dump published despite sweep"
+[ ! -e "$ORPH" ] || a_fail "old orphan temp was NOT culled"
+a_eq 0 "$(count_tmp)" "no temps remain"
+a_grep "culled stranded temp" "$LOG" "gate-1 cull message"
+a_grep "culled=1" "$LOG" "sweep summary culled count"
+end_case
+
+# --- Case 11: a fresh temp is kept and never probed -----------------------------
+
+begin_case "fresh temp (age < 300s) is kept and never probed"
+BDIR="$WORK/c11"; mkdir -p "$BDIR"
+# Fresh-orphan fixture: mtime is NOW, younger than the 300s probe floor --
+# presumptively a live run's metadata phase, so the sweep must keep it AND
+# must not spend a probe on it.
+ORPH="$BDIR/.${CFG_DB}.freshtemp01"
+: > "$ORPH"
+SLEEP_LOG="$WORK/sleep11.log"; rm -f "$SLEEP_LOG"; export SLEEP_LOG
+CFG_MAX=14 CFG_MIN=8192 CFG_GRACE=7200 CFG_BYTES=65536 CFG_RC=0 CFG_SLEEP=0
+STUBPATH="$STUBBIN:$STUBSL"
+rc=0; invoke "$LOG" || rc=$?
+STUBPATH="$STUBBIN"
+a_rc 0 "$rc" "run with fresh temp"
+a_eq 1 "$(count_dumps)" "dump published"
+[ -e "$ORPH" ] || a_fail "fresh temp was culled -- must be kept without probing"
+# Asserted via the literal path because the exported stub var is unset
+# below (bash set -u would abort on the bare reference after unset).
+[ ! -e "$WORK/sleep11.log" ] || a_fail "probe ran on a fresh temp (sleep stub was invoked)"
+a_grep "kept=1" "$LOG" "sweep summary kept count"
+a_grep "culled=0" "$LOG" "sweep summary culled count"
+unset SLEEP_LOG
+end_case
+
+# --- Case 12: gate-2 probe culls a write-silent temp after exactly one probe ----
+
+begin_case "probe-frozen temp (300s <= age < grace, no writes) is culled after one probe"
+BDIR="$WORK/c12"; mkdir -p "$BDIR"
+# Probe-frozen fixture: mtime ten minutes back -- past the 300s probe floor,
+# short of grace -- so gate 2 fires. The sleep stub only LOGS (no touch), so
+# the file is byte-identical at re-stat: the frozen-writer shape.
+ORPH="$BDIR/.${CFG_DB}.frozentemp01"
+: > "$ORPH"
+touch -d '10 minutes ago' "$ORPH"
+SLEEP_LOG="$WORK/sleep12.log"; rm -f "$SLEEP_LOG"; export SLEEP_LOG
+CFG_MAX=14 CFG_MIN=8192 CFG_GRACE=7200 CFG_BYTES=65536 CFG_RC=0 CFG_SLEEP=0
+STUBPATH="$STUBBIN:$STUBSL"
+rc=0; invoke "$LOG" || rc=$?
+STUBPATH="$STUBBIN"
+a_rc 0 "$rc" "run with probe-frozen temp"
+a_eq 1 "$(count_dumps)" "dump published"
+[ ! -e "$ORPH" ] || a_fail "probe-frozen temp was NOT culled"
+# Exactly ONE probe pause: the sleep must run per-candidate (here: once),
+# never unconditionally, or a normal zero-candidate night would pay for it.
+sleeps=$(wc -l < "$WORK/sleep12.log")
+a_eq 1 "$sleeps" "sleep stub invocations (exactly one probe)"
+a_grep "probe: no writes in 60s" "$LOG" "gate-2 cull message"
+a_grep "culled=1" "$LOG" "sweep summary culled count"
+unset SLEEP_LOG
+end_case
+
+# --- Case 13: gate-2 probe KEEPS a temp whose indicator moves -------------------
+
+begin_case "probe-live temp (indicator moves during probe) is kept"
+BDIR="$WORK/c13"; mkdir -p "$BDIR"
+# Probe-live fixture: same age band as case 12, but the sleep stub is given
+# SLEEP_TOUCH=$ORPH, so on the stub invocation (between the probe's two
+# stats) it re-touches the temp. The re-stat then sees a moved mtime -- the
+# live-writer shape -- without waiting for real time to advance, which real
+# clocks cannot do on demand. Mechanism: the stub IS the "writer" and the
+# probe's keep branch is exercised exactly as production would see it.
+ORPH="$BDIR/.${CFG_DB}.livetemp001"
+: > "$ORPH"
+touch -d '10 minutes ago' "$ORPH"
+SLEEP_LOG="$WORK/sleep13.log"; rm -f "$SLEEP_LOG"; export SLEEP_LOG
+SLEEP_TOUCH="$ORPH"; export SLEEP_TOUCH
+CFG_MAX=14 CFG_MIN=8192 CFG_GRACE=7200 CFG_BYTES=65536 CFG_RC=0 CFG_SLEEP=0
+STUBPATH="$STUBBIN:$STUBSL"
+rc=0; invoke "$LOG" || rc=$?
+STUBPATH="$STUBBIN"
+a_rc 0 "$rc" "run with probe-live temp"
+a_eq 1 "$(count_dumps)" "dump published"
+[ -e "$ORPH" ] || a_fail "probe-live temp was culled -- a moving indicator must keep it"
+a_eq 1 "$(count_tmp)" "kept orphan is the only temp left (own temp published)"
+sleeps=$(wc -l < "$WORK/sleep13.log")
+a_eq 1 "$sleeps" "sleep stub invocations (exactly one probe)"
+a_grep "kept=1" "$LOG" "sweep summary kept count"
+a_grep "culled=0" "$LOG" "sweep summary culled count"
+unset SLEEP_LOG SLEEP_TOUCH
+end_case
+
+# --- Case 14: another database's temp is never touched --------------------------
+
+begin_case "other database's old temp is left untouched by this DB's sweep"
+BDIR="$WORK/c14"; mkdir -p "$BDIR"
+# Cross-DB fixture: an old orphan in ANOTHER database's namespace. The name
+# gate (.otherdb.* vs .testdb.*) must keep this run's sweep away from it --
+# each sweep owns only its own DB's temps, even inside the same folder.
+OTHER="$BDIR/.otherdb.deadtemp01"
+: > "$OTHER"
+touch -d '3 days ago' "$OTHER"
+CFG_MAX=14 CFG_MIN=8192 CFG_GRACE=7200 CFG_BYTES=65536 CFG_RC=0 CFG_SLEEP=0
+rc=0; invoke "$LOG" || rc=$?
+a_rc 0 "$rc" "run beside another DB's orphan"
+a_eq 1 "$(count_dumps)" "dump published"
+[ -e "$OTHER" ] || a_fail "other DB's temp was culled -- sweep leaked its scope"
+a_grep "culled=0" "$LOG" "sweep summary culled count"
+a_grep "kept=0" "$LOG" "sweep summary kept count"
+end_case
+
+# --- Case 15: ORPHAN_GRACE_SECONDS guard matrix ---------------------------------
+
+begin_case "ORPHAN_GRACE_SECONDS guard rejects 0, 00, 010, abc"
+for bad in 0 00 010 abc; do
+    BDIR="$WORK/c15"; mkdir -p "$BDIR"
+    # Valid MAX/MIN so the new guard is the one that fires: the knob is
+    # validated in the config section, after the other two.
+    CFG_MAX=14 CFG_MIN=8192 CFG_GRACE="$bad"
+    rc=0; invoke "$LOG" || rc=$?
+    a_rc 1 "$rc" "ORPHAN_GRACE_SECONDS=$bad"
+    a_grep "ORPHAN_GRACE_SECONDS must be a positive integer" "$LOG" "ORPHAN_GRACE_SECONDS=$bad"
+done
+CFG_GRACE=7200
+end_case
+
+# --- Case 16: sweep listing failure skips the sweep, backup still publishes -----
+
+begin_case "sweep listing failure skips the sweep and the backup still publishes"
+BDIR="$WORK/c16"; mkdir -p "$BDIR"
+# Seeded old orphan (gate-1 eligible): if the sweep RAN, it would be culled.
+# The stubbed ls fails only the sweep's `ls -1a`, so the only green outcome
+# that also keeps this temp is the skip path -- which is the production
+# fail-safe: housekeeping never blocks a backup, nothing is culled on a
+# failed enumeration.
+ORPH="$BDIR/.${CFG_DB}.deadtemp02"
+: > "$ORPH"
+touch -d '3 days ago' "$ORPH"
+CFG_MAX=14 CFG_MIN=8192 CFG_GRACE=7200 CFG_BYTES=65536 CFG_RC=0 CFG_SLEEP=0
+STUBPATH="$STUBBIN:$STUBLS"
+rc=0; invoke "$LOG" || rc=$?
+STUBPATH="$STUBBIN"
+a_rc 0 "$rc" "backup succeeds despite sweep listing failure"
+a_eq 1 "$(count_dumps)" "dump published past the skipped sweep"
+[ -e "$ORPH" ] || a_fail "orphan was culled even though the sweep listing failed"
+a_grep "orphan sweep skipped" "$LOG" "skip warning"
 end_case
 
 # --- Summary ------------------------------------------------------------------

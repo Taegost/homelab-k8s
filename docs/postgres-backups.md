@@ -18,7 +18,7 @@ One shared, env-driven backup script runs for all apps; only per-app environment
 - **Connection target:** the CNPG **replica** service `postgres-ro.postgres.svc.cluster.local:5432` — never the PgBouncer pooler. `pg_dump` is incompatible with PgBouncer's transaction pooling mode (the same exception class as advisory locks — see the pooler notes in [postgres-runbooks.md](postgres-runbooks.md)), and dumping the replica keeps the read load entirely off the primary.
 - **Dump safety on the replica:** `hot_standby_feedback: "on"` is set under `spec.postgresql.parameters` in `apps/postgres/cluster-postgres.yaml`. Without it, WAL replay on the standby can cancel a long dump read ("canceling statement due to conflict with recovery") once `max_standby_streaming_delay` (default 30s) expires — loud in the Job log, but that night's backup silently doesn't happen. The parameter makes the standby report its query snapshots to the primary, holding back vacuum cleanup while replica queries run.
 - **Output:** `pg_dump --format=custom` written to a timestamped `<db>-YYYYMMDD-HHMMSS.dump` file (no gzip pipe — custom format is already zlib-compressed internally, and a gzip pipe would mask `pg_dump`'s exit code behind gzip's). Custom format is also the only format `pg_restore` can restore selectively. The seconds-precision stamp is fixed-width, so lexical filename order is chronological (which the retention prune relies on).
-- **Atomic publish:** the dump never exists under its final `.dump` name until it is complete and verified. Each run writes to a hidden temp path that `mktemp` generates from the `.<db>.XXXXXXXXXX` template in the same directory — unique per run, so two overlapping runs (a manual Job beside the nightly one, which `concurrencyPolicy` cannot prevent) each hold their own in-flight file; the leading dot keeps it out of both the `<db>-*.dump` retention glob and restore browsing. The script fixes the mode to 0644 immediately after creating the temp (mktemp creates 0600; the published dump must stay browsable on the SMB share), checks the size floor against the temp, then promotes it with a single rename within the same directory. A truncated file can therefore never sit under a `.dump` name, and a kill signal the shell cannot trap (SIGKILL from OOM or eviction) strands only the invisible temp — the restore pool never sees a partial dump.
+- **Atomic publish:** the dump never exists under its final `.dump` name until it is complete and verified. Each run writes to a hidden temp path that `mktemp` generates from the `.<db>.XXXXXXXXXX` template in the same directory — unique per run, so two overlapping runs (a manual Job beside the nightly one, which `concurrencyPolicy` cannot prevent) each hold their own in-flight file; the leading dot keeps it out of both the `<db>-*.dump` retention glob and restore browsing. The script fixes the mode to 0644 immediately after creating the temp (mktemp creates 0600; the published dump must stay browsable on the SMB share), checks the size floor against the temp, then promotes it with a single rename within the same directory. A truncated file can therefore never sit under a `.dump` name, and a kill signal the shell cannot trap (SIGKILL from OOM or eviction) strands only the invisible temp — the restore pool never sees a partial dump, and the next run's orphan sweep reclaims the stranded temp (see [Retention and tuning](#retention-and-tuning)).
 - **Storage:** one `smb-backups` PVC per app (`apps/<app>/persistentvolumeclaim-<app>-db-backups.yaml`, also `namespace: postgres`), dynamically provisioned onto the Unraid `Backups` share.
 
 Credentials are never duplicated: each job reads the app's **existing** `<app>-db-credentials` Secret in the `postgres` namespace (keys `username`/`password`) via `envFrom`. No app-namespace copy exists or is needed.
@@ -73,10 +73,18 @@ Configuration is 100% environment; the script never changes per app.
 | `username` / `password` | (required) | Via `envFrom` the app's `<app>-db-credentials` Secret; the script maps them to `PGUSER`/`PGPASSWORD`. |
 | `MIN_DUMP_BYTES` | `8192` | Size floor. A dump smaller than this is deleted and the job fails — a "successful" dump of a few hundred bytes means something is wrong (emptied database, auth against the wrong schema). Must be a positive integer **without leading zeros** — rejected outright like `MAX_BACKUPS` (see [the leading-zero guard learning](solutions/logic-errors/posix-shell-arithmetic-leading-zero-guard.md); there the guard also stops the size comparison from erroring inside an `if`-condition, where `set -e` does not fire and every dump would silently pass the floor). |
 | `MAX_BACKUPS` | `14` | Newest dumps to keep per database (≈ two weeks of nightly recovery points). Must be a positive integer **without leading zeros** — the script rejects `00`-style values outright (dash octal arithmetic would corrupt the prune; see [the leading-zero guard learning](solutions/logic-errors/posix-shell-arithmetic-leading-zero-guard.md)). Optional per CronJob — no job sets it initially, so every app uses the default. |
+| `ORPHAN_GRACE_SECONDS` | `7200` | Orphan-sweep grace in seconds. A hidden temp file older than this is culled as stranded with no further checks; a temp between 300s and this age is write-probed first (see the Stranded temp files note below). Default is twice the 3600s job deadline, so no live run's temp can reach the gate. Must be a positive integer **without leading zeros** — rejected outright like `MAX_BACKUPS`. |
 | `BACKUP_DIR` | `/backups` | Output directory (the job's PVC mount). |
 | `TZ` | (from caller) | Filename timestamp zone — the CronJobs set `America/New_York`. |
 
 **Failure semantics:** the dump never exists under a `.dump` name until it is complete and verified. Every failure path before the publish — `pg_dump` failing, mid-write abort, undersized output, bad credentials — deletes the in-flight temp file before exiting non-zero; the dump becomes visible to retention and restore only via the atomic publish after the size floor passes, so a red job never leaves a partial file that a freshest-filename restore could grab. A prune failure is the one exception that keeps its file: it is a housekeeping error, not a backup error — tonight's published dump is KEPT and the job still fails red so the share problem gets looked at. A green job always means a plausible dump file exists in the folder; a red prune job still means tonight's backup exists. Retained failed-job history (`failedJobsHistoryLimit: 3`) keeps the last few failures inspectable until backup-failure alerting exists (tracked in Issue 90).
+
+**Stranded temp files.** A kill the shell cannot trap — SIGKILL from OOM, eviction, or node loss — dies before the failure-path cleanup runs and strands that run's hidden temp file forever: retention never matches it (leading dot, no `.dump` suffix), so the share would slowly accumulate invisible orphans. The script sweeps them on every run, before the dump: it lists hidden temps for **this database only** (never another database's temps, never published dumps) and applies two gates —
+
+1. **Grace:** age ≥ `ORPHAN_GRACE_SECONDS` (default 7200 = the 3600s job deadline plus margin, so no live run's temp can reach it) → culled outright.
+2. **Probe:** age between 300s and grace → mtime **and** size are snapshotted, the sweep sleeps 60s, and the temp is culled only if **both** are unchanged. Both indicators because custom-format `pg_dump` writes continuously (fresh mtime) *and* seek-patches the format header (size can move without appends) — a false cull would need a live dump to be fully write-silent for a whole minute past five minutes of age.
+
+Temps under 300s are never probed — a write-silent young temp is presumptively a live run's metadata phase (catalog reads before data flows). The sweep is fail-safe: a listing or stat failure (SMB hiccup) skips it with a warning and the backup proceeds — housekeeping never blocks a backup, and nothing is deleted on uncertainty. **Limits, stated plainly:** the sweep reclaims provably-dead writers; it does **not** fence concurrent live ones. Overlapping runs are kept apart by `mktemp` uniqueness (see Atomic publish), because no cross-node mutual exclusion exists in shell + SMB — `flock` would be client-kernel-local. The grace is tunable per CronJob via `ORPHAN_GRACE_SECONDS`.
 
 ---
 
@@ -94,16 +102,43 @@ kubectl logs -n postgres -l job-name=<job-name> -f
 
 A successful run prints a summary line: `Backup OK: db=<db> file=... size=...B retained=...`.
 
-**Manual runs are NOT serialized against the nightly run.** `concurrencyPolicy: Forbid` governs scheduled fires only — a Job created by hand bypasses it entirely, so triggering inside the 01:00–04:15 ET window can stack a second `pg_dump` beside a live one. When exclusivity matters, suspend the CronJob first, wait out any active run, trigger, then re-arm:
+**Manual runs are NOT serialized against the nightly run.** `concurrencyPolicy: Forbid` governs scheduled fires only — a Job created by hand bypasses it entirely, so triggering inside the 01:00–04:15 ET window can stack a second `pg_dump` beside a live one. When exclusivity matters, run the full sequence below: suspend, wait out any active run, trigger under the fixed name `<app>-db-backup-manual`, wait for terminal state, check the result, clean up, then re-arm. The fixed name is deliberate — step 3 (cleanup of a retained Job) and step 6 (delete after inspection) keep it reusable run after run.
 
 ```bash
+# 1. Suspend the CronJob so the nightly trigger cannot fire mid-procedure.
 kubectl patch cronjob <app>-db-backup -n postgres -p '{"spec":{"suspend":true}}'
-kubectl get jobs -n postgres    # wait until no <app>-db-backup Job still shows an ACTIVE pod
+
+# 2. Wait out any active run. Suspending a CronJob does NOT stop an
+#    already-running Job — this step is what actually guarantees exclusivity.
+kubectl get jobs -n postgres    # proceed when no <app>-db-backup Job still shows an ACTIVE pod
+
+# 3. Remove any manual Job retained from a previous run — a leftover with
+#    the fixed name makes step 4 fail with AlreadyExists. NEVER delete an
+#    active Job: the jsonpath prints the active-pod count; empty output
+#    (terminal state, no running pods) means it is safe to delete, non-empty
+#    means stop and investigate before touching anything.
+kubectl get job <app>-db-backup-manual -n postgres -o jsonpath='{.status.active}'
+kubectl delete job <app>-db-backup-manual -n postgres
+
+# 4. Create the manual Job.
 kubectl create job --from=cronjob/<app>-db-backup <app>-db-backup-manual -n postgres
+
+# 5. Wait for the Job to complete (3900s = the 3600s deadline + margin).
+kubectl wait -n postgres --for=condition=complete --timeout=3900s job/<app>-db-backup-manual
+
+# 6. Check the result (the summary line is "Backup OK: ..."), then delete
+#    the manual Job so the name is reusable next time. The published dump
+#    lives on the SMB share and is not affected by deleting the Job object.
+kubectl logs -n postgres -l job-name=<app>-db-backup-manual
+kubectl delete job <app>-db-backup-manual -n postgres
+
+# 7. Re-arm the nightly schedule.
 kubectl patch cronjob <app>-db-backup -n postgres -p '{"spec":{"suspend":false}}'
 ```
 
-Suspending a CronJob does not stop an already-running Job — the wait step is what actually guarantees exclusivity. Don't forget the final unsuspend: a suspended CronJob fires nothing, silently, every night.
+Step 5's `--for=condition=complete` observes **success only** — it says nothing about failure, and a Job that fails never turns `Complete`, so `kubectl wait` burns the full 3900s and then exits non-zero. On a timeout or error, inspect before doing anything else: `kubectl describe job <app>-db-backup-manual -n postgres` (check the `Complete`/`Failed` conditions) and `kubectl get pod -n postgres -l job-name=<app>-db-backup-manual` followed by `kubectl describe pod` on it. **Unsuspend only after the Job is terminal — success, or a failure you have investigated.** The D-state caveat from [Architecture](#architecture) applies here too: a `pg_dump` wedged in uninterruptible I/O can outlive the deadline with its replica snapshot still open, so a pod that is still running past the timeout needs manual investigation (not a blind delete) before re-arming — unsuspending while it is wedged schedules a fresh nightly run on top of the exact problem the deadline exists to bound.
+
+Don't forget the final unsuspend: a suspended CronJob fires nothing, silently, every night.
 
 ---
 
@@ -209,7 +244,7 @@ Each app's backup is two manifest files copied from an existing app plus one sch
    `persistentvolumeclaim-<app>-db-backups.yaml` and `cronjob-<app>-db-backup.yaml` (e.g. copy honcho's pair). Both set `namespace: postgres` explicitly — keep that, even though the files live in the app's directory.
 2. **Set the app-specific values:** `DB_NAME` (the database created for the app), the `envFrom` Secret name (`<app>-db-credentials` — it must already exist in the `postgres` namespace with keys `username`/`password`, which it does if the database was provisioned per [postgres-runbooks.md](postgres-runbooks.md)), and all resource names (CronJob `<app>-db-backup`, PVC `<app>-db-backups`, volumes/mounts).
 3. **Take the next free 15-minute slot OUTSIDE 02:00–02:59 ET**, within (or extending past) the 01:00–04:15 window. Check the schedule table at the top of this doc for the taken slots; extend past 04:15 if the window is full. **DST rationale, again, because this is the step where it gets violated:** 02:00–02:59 ET does not exist on the America/New_York spring-forward night, and Kubernetes silently skips a job scheduled inside it once a year — no error, just a missing backup. Never schedule in that hour.
-4. **Optionally set `MAX_BACKUPS`** in the job's env to override the 14-dump default (e.g. a high-churn database that should keep more recovery points). `MIN_DUMP_BYTES` also exists if a floor different from 8192 is warranted — rare.
+4. **Optionally set `MAX_BACKUPS`** in the job's env to override the 14-dump default (e.g. a high-churn database that should keep more recovery points). `MIN_DUMP_BYTES` also exists if a floor different from 8192 is warranted — rare. `ORPHAN_GRACE_SECONDS` also exists (orphan-sweep grace, see [Retention and tuning](#retention-and-tuning)) — leave the 7200s default unless a hand-created Job legitimately runs longer than two hours.
 5. **Add a row to the schedule table** at the top of this document, including the secret name and any naming irregularity.
 
 ---

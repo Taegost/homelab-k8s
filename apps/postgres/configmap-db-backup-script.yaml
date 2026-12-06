@@ -35,6 +35,10 @@ data:
     #                     fails (default 8192). Positive integer, no leading
     #                     zeros -- validated like MAX_BACKUPS
     #   MAX_BACKUPS       newest dumps to keep per database (default 14)
+    #   ORPHAN_GRACE_SECONDS orphan-sweep grace in seconds (default 7200):
+    #                     hidden temps older than this are culled as
+    #                     stranded; temps between 300s and this age are
+    #                     write-probed first (see the orphan sweep section)
     #   BACKUP_DIR        output directory (default /backups -- the job's PVC)
     #   TZ                filename timestamp zone -- the script sets none and
     #                     relies on the caller; the CronJobs set
@@ -43,10 +47,12 @@ data:
     #
     # Failure semantics: every failure path deletes the in-flight temp file
     # before exiting non-zero -- a green job always means a plausible dump
-    # file exists. The dump becomes visible to retention and restore only
-    # via the atomic publish after the size floor passes; a prune failure
-    # keeps the published dump and fails the job. Operator docs:
-    # docs/postgres-backups.md.
+    # file exists. Temps stranded by kills the shell cannot trap (SIGKILL
+    # from OOM/eviction) are reclaimed by the orphan sweep at the top of
+    # every subsequent run. The dump becomes visible to retention and
+    # restore only via the atomic publish after the size floor passes; a
+    # prune failure keeps the published dump and fails the job. Operator
+    # docs: docs/postgres-backups.md.
 
     set -eu
 
@@ -92,6 +98,132 @@ data:
             exit 1
             ;;
     esac
+
+    # Orphan-sweep grace: a hidden temp older than this many seconds is
+    # culled as stranded without probing (see the sweep section below).
+    # Default 7200 -- twice the CronJobs' activeDeadlineSeconds (3600), so
+    # no LIVE run's temp can ever reach the gate. Same class-rejecting guard
+    # as the other two numbers: a non-numeric or zero/leading-zero value
+    # would corrupt the age comparison the same way a leading-zero
+    # MAX_BACKUPS corrupts the prune arithmetic (dash octal). Reject the
+    # whole class, loudly, before anything runs.
+    ORPHAN_GRACE_SECONDS="${ORPHAN_GRACE_SECONDS:-7200}"
+
+    case "$ORPHAN_GRACE_SECONDS" in
+        ''|*[!0-9]*|0*)
+            echo "ERROR: ORPHAN_GRACE_SECONDS must be a positive integer (got: '$ORPHAN_GRACE_SECONDS')." >&2
+            exit 1
+            ;;
+    esac
+
+    # --- Orphan sweep -------------------------------------------------------------
+
+    # SIGKILL (OOM kill, eviction, node loss) gives the shell no chance to
+    # run the EXIT trap, so the killed run's hidden mktemp file is stranded
+    # on the SMB share forever: retention never matches it (leading dot, no
+    # .dump suffix) and nothing else reclaims it. This sweep reclaims those
+    # orphans on every run. It sits BEFORE the credentials check because it
+    # is pure housekeeping that must never depend on database connectivity,
+    # and before mktemp creates this run's own temp -- so the sweep can
+    # never touch its own in-flight file.
+    #
+    # Scope: hidden temps matching .<DB_NAME>.* ONLY. Never another
+    # database's temps (the name gate makes that explicit even though each
+    # job has its own share folder), and never published *.dump files.
+    #
+    # Two gates, in order of age:
+    #   Gate 1 (grace):  age >= ORPHAN_GRACE_SECONDS -> cull outright. No
+    #                    live run can hold a temp this old (deadline is
+    #                    3600s, grace defaults to 7200).
+    #   Gate 2 (probe):  300 <= age < grace -> snapshot mtime AND size,
+    #                    sleep 60, re-stat. BOTH unchanged -> cull; EITHER
+    #                    moved -> keep (a writer is live). Both indicators
+    #                    because custom-format pg_dump writes continuously
+    #                    (fresh mtime) and also seek-patches the format
+    #                    header (size can move without appends) -- either
+    #                    one moving proves life, so a false cull would
+    #                    need a live dump to be fully write-silent for a
+    #                    whole minute past five minutes of age.
+    #   Age < 300s:      keep without probing -- a write-silent young temp
+    #                    is presumptively a live run's metadata phase
+    #                    (catalog reads before data flows to the file).
+    #
+    # Fail-safe by design: a listing or stat failure (SMB hiccup) skips or
+    # stops the sweep with a WARN and the backup continues -- housekeeping
+    # must never block a backup, and nothing is deleted on uncertainty. A
+    # refused unlink is logged and the temp is left for the next run.
+    #
+    # Limits, stated honestly: this sweep reclaims provably-dead writers; it
+    # does NOT fence concurrent live ones. Overlapping runs are kept apart
+    # by mktemp uniqueness (see the TMP comment below), because no
+    # cross-node mutual exclusion exists in shell + SMB -- flock would be
+    # client-kernel-local. The 300s floor plus the dual-indicator probe
+    # make culling a live writer's temp practically impossible, not
+    # structurally impossible.
+    NOW_S=$(date +%s)
+    CULLED=0
+    KEPT=0
+    if SWEEP_LISTING=$(ls -1a "$BACKUP_DIR"); then
+        for CAND in $SWEEP_LISTING; do
+            # Name gate: this database's hidden temps only (see section
+            # comment). Everything else in the listing is skipped. mktemp
+            # names are alphanumeric, so the unquoted word split and the
+            # case pattern are both safe.
+            case "$CAND" in
+                ."$DB_NAME".*) ;;
+                *) continue ;;
+            esac
+            # A listed temp can vanish mid-sweep (its own run published it
+            # between listing and stat). Same response as an SMB error:
+            # stop the sweep, leave whatever remains for the next run.
+            if ! CAND_STAT=$(stat -c '%Y %s' "$BACKUP_DIR/$CAND"); then
+                echo "WARN: orphan sweep stopped for $DB_NAME -- cannot stat $BACKUP_DIR/$CAND; remaining temps left in place." >&2
+                break
+            fi
+            # A future mtime (clock skew) yields a negative age, which
+            # passes neither gate: the safe side of every comparison.
+            CAND_MT=${CAND_STAT%% *}
+            CAND_AGE=$((NOW_S - CAND_MT))
+            if [ "$CAND_AGE" -ge "$ORPHAN_GRACE_SECONDS" ]; then
+                if rm -f "$BACKUP_DIR/$CAND"; then
+                    echo "Orphan sweep: culled stranded temp $BACKUP_DIR/$CAND (age ${CAND_AGE}s >= grace ${ORPHAN_GRACE_SECONDS}s)"
+                    CULLED=$((CULLED + 1))
+                else
+                    echo "WARN: orphan sweep could not remove $BACKUP_DIR/$CAND -- left in place, will retry next run." >&2
+                    KEPT=$((KEPT + 1))
+                fi
+            elif [ "$CAND_AGE" -ge 300 ]; then
+                # Gate 2: CAND_STAT (above) is the before snapshot -- mtime
+                # and size from one stat. After the minute, only a
+                # byte-identical pair proves no writer touched the file.
+                sleep 60
+                if ! AFTER_STAT=$(stat -c '%Y %s' "$BACKUP_DIR/$CAND"); then
+                    echo "WARN: orphan sweep stopped for $DB_NAME -- cannot re-stat $BACKUP_DIR/$CAND; remaining temps left in place." >&2
+                    break
+                fi
+                if [ "$CAND_STAT" = "$AFTER_STAT" ]; then
+                    if rm -f "$BACKUP_DIR/$CAND"; then
+                        echo "Orphan sweep: culled stranded temp $BACKUP_DIR/$CAND (probe: no writes in 60s at age ${CAND_AGE}s)"
+                        CULLED=$((CULLED + 1))
+                    else
+                        echo "WARN: orphan sweep could not remove $BACKUP_DIR/$CAND -- left in place, will retry next run." >&2
+                        KEPT=$((KEPT + 1))
+                    fi
+                else
+                    # mtime or size moved during the probe: a writer is
+                    # live, the temp belongs to a running dump.
+                    KEPT=$((KEPT + 1))
+                fi
+            else
+                # Younger than the 300s probe floor: kept without probing,
+                # but still counted as active in the summary line.
+                KEPT=$((KEPT + 1))
+            fi
+        done
+        echo "Orphan sweep ($DB_NAME): culled=$CULLED orphaned temp(s), kept=$KEPT active"
+    else
+        echo "WARN: orphan sweep skipped for $DB_NAME -- cannot list $BACKUP_DIR; backup continues, stranded temps (if any) stay for a later run." >&2
+    fi
 
     # --- Database connection ---------------------------------------------------
 
