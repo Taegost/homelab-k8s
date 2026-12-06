@@ -185,9 +185,11 @@ chmod 0755 "$STUBRM/rm"
 
 # ls stub for the prune-listing-failure case: exits 2 without listing,
 # simulating an SMB directory-enumeration error. Scoped to that one case via
-# PATH, exactly like the rm stub above. No delegation needed: within that
-# case the script's only ls call is the prune listing, and the script exits
-# on the listing failure before any later consumer could run.
+# PATH, exactly like the rm stub above. No delegation needed: the stub fails
+# BOTH of the script's ls call sites -- the orphan sweep's ls -1a first,
+# which the sweep fail-safes past with a WARN (housekeeping never blocks a
+# backup), and then the prune listing, whose failure is the behavior under
+# test: the script exits rc 1 with tonight's dump KEPT.
 STUBLB="$WORK/bin-lsfail"
 mkdir -p "$STUBLB"
 cat > "$STUBLB/ls" <<'EOF'

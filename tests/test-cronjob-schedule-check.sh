@@ -45,7 +45,8 @@
 #
 # Usage: ./tests/test-cronjob-schedule-check.sh   (the pre-commit hook
 #        invokes it as `bash tests/test-cronjob-schedule-check.sh`)
-# Runtime budget: ~5 seconds on one core (19 fixture repos).
+# Runtime budget: ~5 seconds on one core (20 fixture repos: 15 one-off
+# mkfixture calls + 2 unparseable-loop + 3 out-of-range-loop iterations).
 
 set -u
 
