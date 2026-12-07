@@ -42,10 +42,11 @@ All times are `America/New_York` (each CronJob sets `timeZone`, and the containe
 | plane | `plane` | `plane-db-backup` | 04:00 | `0 4 * * *` | `apps/plane/cronjob-plane-db-backup.yaml` | `plane-db-credentials` |
 | honcho | `honcho` | `honcho-db-backup` | 04:15 | `15 4 * * *` | `apps/honcho/cronjob-honcho-db-backup.yaml` | `honcho-db-credentials` |
 
-Two things are deliberate in this table:
+Three things are deliberate in this table:
 
 - **Nothing is scheduled 02:00–02:59 ET.** That hour does not exist on the America/New_York spring-forward night, and Kubernetes silently skips CronJobs scheduled inside it once a year — the job just never fires that night, with no error anywhere. Every schedule is deliberately outside that hour, so the fleet simply stretches 01:00–02:00 and 03:00–04:15 on the DST night.
 - **The librechat job is the one irregular name.** Its CronJob, PVC, secret, and Unraid folder all use `librechat-rag` (hyphenated) because `librechat_rag` is the database name, not the app name. Don't "fix" it — the manifest matches the deployed secret name in the `postgres` namespace.
+- **`librechat-rag-db-backup` fails EVERY night, on purpose.** The `librechat_rag` database is empty (0 rows — LibreChat's RAG feature unused), so its schema-only dump is ~5.8 KB, permanently under the 8192-byte `MIN_DUMP_BYTES` floor. Operator decision 2026-12-07: leave it red. The failure is retained deliberately as (1) a known-red canary for testing backup-failure monitoring/alerting (Issue 90), and (2) a standing reminder to decide whether LibreChat should be deprecated from the cluster at all. If you are debugging backups and this ONE job is red, that is expected — every other red job is a real failure. Revisit if LibreChat is deprecated (job and PVC go away with the app) or RAG starts holding data (dump grows past the floor and the job goes green on its own).
 
 ---
 
@@ -202,6 +203,8 @@ Dumps restore with `pg_restore`. Always restore into a **scratch database** firs
 
 Worked example — restoring the latest `honcho` dump into a scratch database:
 
+**Why the worked example (and every restore TEST) uses `honcho`, not a plain database like `mealie`:** plain databases restore trivially — there is nothing to get wrong. The hard path is the extension-bearing database: `pg_dump` emits `CREATE EXTENSION` statements the app role cannot execute, so a superuser pre-create step is REQUIRED, and it is the only step that can silently break (e.g. after a rebuilt cluster, or if someone "simplifies" the procedure). Testing with `honcho` (pgvector + `btree_gin`) exercises exactly that step; testing with `mealie` would prove only that `pg_restore` runs.
+
 ```bash
 # 1. Get a dump. Either grab the newest file from the Unraid share
 #    (Backups/postgres/honcho-db-backups/) or trigger a fresh one:
@@ -304,6 +307,82 @@ Each app's backup is two manifest files copied from an existing app plus one sch
 ## Post-deploy verification
 
 [Issue 91](https://github.com/Taegost/homelab-k8s/issues/91) tracks the acceptance procedure: manual triggers of all 10 jobs, the wrong-password failure proof, the undersized-floor failure proof, the `honcho` test restore (exercising the superuser extension pre-creation), and the retention check. The dated verification record is appended to this document when complete.
+
+---
+
+## Verification record 2026-12-07 (Issue 91, steps 1–3)
+
+Verified against deployed state `fa7d45b` (PR #92), all on 2026-12-07. Steps 1–3 ran first; steps 4–5 after an operator walkthrough settled the procedure (honcho for the restore — extension-bearing hard path; `MAX_BACKUPS` override rather than seeded fake dumps for retention).
+
+### Step 1 — happy path, manual trigger of all 10 jobs
+
+Each CronJob triggered by hand (`kubectl create job --from=cronjob/<name> -n postgres verify91-<app>`), 2026-12-07 ~10:26 ET. File existence and sizes confirmed independently on the SMB share by a one-off pod mounting all 10 backup PVCs — not just trusted from job logs.
+
+| App | Job result | Dump size (B) | On share |
+|---|---|---|---|
+| manyfold | ✅ exit 0 | 92,610,537 | ✅ |
+| authentik | ✅ exit 0 | 27,808,346 | ✅ |
+| mealie | ✅ exit 0 | 344,437 | ✅ |
+| n8n | ✅ exit 0 | 1,132,242 | ✅ |
+| firefly3 | ✅ exit 0 | 1,381,643 | ✅ |
+| litellm | ✅ exit 0 | 22,871,354 | ✅ |
+| open-webui | ✅ exit 0 | 2,475,322 | ✅ |
+| plane | ✅ exit 0 | 695,905 | ✅ |
+| honcho | ✅ exit 0 | 44,133,255 | ✅ |
+| librechat-rag | ❌ exit 1 — size floor | — (removed) | folder empty |
+
+**Result: 9/10 pass.** The failure is the script working as designed, not a defect — see finding below.
+
+**Finding — `librechat_rag` fails the size floor every night.** The database is *empty*: `langchain_pg_collection` and `langchain_pg_embedding` both hold 0 rows (LibreChat's RAG feature is not in use), so the dump is schema-only at **5,777 bytes**, permanently under the 8,192-byte default floor. Both the nightly run (2026-12-07 03:45 ET) and the manual trigger failed identically, and the folder has never held a dump. **Resolved same day — leave it red deliberately**: the failure doubles as a known-red canary for testing backup-failure alerting (Issue 90) and as a reminder to decide whether LibreChat stays in the cluster. See the Schedule section above for the standing note.
+
+### Step 2 — failure path, bad credentials
+
+One-off Job `verify91-badpw` (ephemeral, not committed): same `db-backup-script` ConfigMap, correct username, deliberately wrong password, `emptyDir` output so the real share is never touched.
+
+- Job **Failed** (exit code 1), `pg_dump: error: ... FATAL: password authentication failed for user "honcho"`
+- Trap fired: `ERROR: backup failed (rc=1) -- removed partial dump /backups/.honcho.APpmOFwfnf` — the hidden `mktemp` temp was removed; no file kept anywhere.
+
+### Step 3 — failure path, undersized floor
+
+One-off Job `verify91-bigfloor` (ephemeral, not committed): real `mealie` backup Job — live credentials, real `mealie-db-backups` PVC — with `MIN_DUMP_BYTES=1073741824` (1 GiB, far above mealie's ~344 KB dump). Mealie's folder held exactly 2 dumps before the run.
+
+- Job **Failed** (exit code 1): `ERROR: dump for mealie is 344437 bytes -- below the MIN_DUMP_BYTES floor (1073741824); removed, failing.`
+- Folder re-listed after: **still exactly the same 2 dumps** — the completed-but-undersized dump never entered the restore pool.
+
+### Step 4 — test restore, extension-bearing (`honcho`) — 2026-12-07
+
+Fresh dump triggered first (`honcho-20261207-105149.dump`, 44.4 MB) so live-database drift during the comparison was seconds, not hours. The restore client was a one-off `postgres:18.3` pod with the `honcho-db-backups` PVC mounted read-only (dump read straight off the share — no `kubectl cp` hop) and `PGPASSWORD` injected via `secretKeyRef`, never written into the pod spec.
+
+1. Superuser `CREATE DATABASE honcho_restore_test OWNER honcho` — ✅
+2. Superuser pre-create in scratch: `CREATE EXTENSION vector; CREATE EXTENSION btree_gin;` — ✅ (the step this test exists to prove)
+3. `pg_restore --no-owner --role=honcho -h postgres-rw` as the `honcho` role — completed. **4 errors ignored, all expected and benign:**
+   - 2× `must be owner of extension` on `COMMENT ON EXTENSION` (cosmetic comments; only the extension owner may set them, the objects themselves restored)
+   - `function user_search already exists` + `permission denied for function user_search` — `user_search` is created by CNPG's PgBouncer bootstrap in **every** database, so the dump's copy collides with the pre-existing one; the existing function is the one PgBouncer actually uses, nothing to fix
+   - Expect exactly these 4 on any honcho restore; a DIFFERENT error count or error class is a real problem.
+4. Table inventory: **21/21 tables present**, identical list.
+5. Row counts (actual `COUNT(*)`, both sides):
+
+   | Table | Source (live) | Restored | |
+   |---|---|---|---|
+   | sessions | 293 | 293 | ✅ |
+   | session_peers | 687 | 687 | ✅ |
+   | documents | 420 | 420 | ✅ |
+   | collections | 17 | 17 | ✅ |
+   | peers | 29 | 29 | ✅ |
+   | tenants | 1 | 1 | ✅ |
+   | queue | 49 | 49 | ✅ |
+   | messages | 5513 | 5512 | ✅ at snapshot |
+   | message_embeddings | 5513 | 5512 | ✅ at snapshot |
+
+   The two −1 rows are one message Hermes wrote **after** the dump: the live DB's newest `messages.created_at` (10:52:48 ET) postdates the dump stamp (10:51:49 ET). `messages` and `message_embeddings` moved together — dump internally consistent, restore exact at snapshot.
+6. Scratch DB dropped, pods/jobs deleted. ✅
+
+### Step 5 — retention prune (`MAX_BACKUPS` override) — 2026-12-07
+
+Operator choice: override `MAX_BACKUPS` on a real run instead of pre-seeding fake dumps — same prune arithmetic at 2 as at 14, and nothing synthetic ever touches the restore pool. Mealie folder held 2 real dumps; one-off Job ran the real backup with `MAX_BACKUPS=2`:
+
+- Job green: `Backup OK: db=mealie file=/backups/mealie-20261207-105602.dump size=344437B retained=2`
+- Folder after: exactly 2 files — the new dump (10:56 ET) plus the prior one (10:26 ET); the OLDEST (01:30 ET nightly) was pruned. Newest-`MAX_BACKUPS`-kept semantics confirmed on the share, not just in the log.
 
 ---
 
