@@ -155,16 +155,18 @@ else
   echo "[14/15] Postgres version-pin lockstep — SKIP (no CNPG cluster or db-backup CronJob changed)"
 fi
 
-# 15. Repo test suite — the three self-contained behavior-test harnesses in
+# 15. Repo test suite — the four self-contained behavior-test harnesses in
 #     tests/ (they live outside .claude/skills/homelab-validate/ because
-#     they assert behavior, not repo state). Runs when the backup script
-#     ConfigMap, ANY tests/ harness, or EITHER covered check script
+#     they assert behavior, not repo state). Runs when EITHER backup
+#     script ConfigMap (db-backup-script, sealed-secrets-key-export), ANY
+#     tests/ harness, or EITHER covered check script
 #     (cronjob-schedule-check, postgres-version-pin-check) is staged: any
 #     of those can change what the cases assert or how the checks behave,
-#     so all three harnesses re-run together as one suite. All three test
-#     exactly what is being committed: the db-backup harness extracts its
-#     script from the STAGED index copy of the ConfigMap (git show :path,
-#     with a working-tree fallback on a fresh clone), and the two
+#     so all four harnesses re-run together as one suite. All four test
+#     exactly what is being committed: the two script harnesses (db-backup,
+#     sealed-secrets-key-export) each extract their script from the STAGED
+#     index copy of their ConfigMap (git show :path, with a working-tree
+#     fallback on a fresh clone), and the two
 #     check-script harnesses run against an INDEX SNAPSHOT — the four files
 #     they touch (both harnesses, both check scripts) are materialized from
 #     the index into a temp dir preserving the repo's relative layout, with
@@ -175,10 +177,11 @@ fi
 #     tree (the old behavior) diverged from the commit under partial staging
 #     (git add -p): a checker staged broken while its working-tree copy was
 #     already fixed passed the suite and still shipped broken.
-if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^tests/|cronjob-schedule-check\.sh$|postgres-version-pin-check\.sh$'; then
+if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^apps/sealed-secrets/configmap-sealed-secrets-key-export\.yaml$|^tests/|cronjob-schedule-check\.sh$|postgres-version-pin-check\.sh$'; then
   echo ""
-  echo "[15/15] Repo test suite (db-backup / cronjob-schedule / postgres-version-pin)..."
+  echo "[15/15] Repo test suite (db-backup / sealed-secrets-key-export / cronjob-schedule / postgres-version-pin)..."
   bash "$REPO_ROOT/tests/test-db-backup.sh" || FAILED=1
+  bash "$REPO_ROOT/tests/test-sealed-secrets-key-export.sh" || FAILED=1
   # Index snapshot for the two check-script harnesses (see rationale above).
   SNAP=$(mktemp -d "${TMPDIR:-/tmp}/homelab-precommit-tests.XXXXXX")
   mkdir -p "$SNAP/tests" "$SNAP/.claude/skills/homelab-validate/scripts"
@@ -199,7 +202,7 @@ if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^
   rm -rf "$SNAP"
 else
   echo ""
-  echo "[15/15] Repo test suite — SKIP (backup script ConfigMap, tests/ harnesses, and covered check scripts unchanged)"
+  echo "[15/15] Repo test suite — SKIP (backup script ConfigMaps, tests/ harnesses, and covered check scripts unchanged)"
 fi
 
 echo ""
