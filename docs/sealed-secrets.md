@@ -116,6 +116,8 @@ Re-create the plaintext secret locally with the new values and re-run `kubeseal`
 
 ## Backing Up the Private Key
 
+This backup is **automated**: a monthly CronJob (`sealed-secrets-key-export`, `kube-system`) exports every key generation to the SMB backup share with checksums and configurable retention — schedule, retention, trust boundary, and the restore procedure are in [sealed-secrets-key-backup.md](sealed-secrets-key-backup.md). The manual command below remains the ad-hoc / escape-hatch path (for example, to capture a rotation immediately rather than waiting for the next monthly run).
+
 > ⚠️ If you lose the private key and rebuild your cluster, all existing `SealedSecret` manifests become permanently unrecoverable. You would need to re-encrypt every secret from scratch.
 
 **Back up the private key immediately after the controller is first deployed**, and again after each key rotation (see [Key Rotation](#key-rotation) below).
