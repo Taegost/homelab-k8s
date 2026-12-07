@@ -50,7 +50,7 @@ Placed after config guards and **before** the new `mktemp` pair, so a temp stran
 - **Best-effort by design:** `2>/dev/null || :` swallows errors, because housekeeping must never redden a backup run.
 - **Name-match both temp shapes** (`.main.XXXX` and `.main.sha256.XXXX`); `-maxdepth 1 -type f` keeps it to the share's top level. It also recovers the pre-trap window (a second-`mktemp`/`chmod` failure strands the first temp before the trap exists) on the next run.
 
-This matches the repo's established pattern: the nightly pg_dump script (`ORPHAN_GRACE_SECONDS`, default 7200 = its own deadline) pioneered the same sweep. The key-export script initially omitted it; this learning generalizes the convention and raises the stakes — the pg_dump temp is disposable, the key-export temp holds the **plaintext master key**.
+This matches the repo's established pattern: the nightly pg_dump script (`ORPHAN_GRACE_SECONDS`, default 7200 = twice its 3600s deadline) pioneered the same sweep. The key-export script initially omitted it; this learning generalizes the convention and raises the stakes — the pg_dump temp is disposable, the key-export temp holds the **plaintext master key**.
 
 Word cleanup claims to match the mechanism, in the script header and operator docs:
 
@@ -92,12 +92,12 @@ echo fresh > "$BDIR/.main.FRESHTEMP"
 [ -e "$BDIR/.main.FRESHTEMP" ] || a_fail "fresh temp was reaped (sweep must only touch +60min files)"
 ```
 
-Age fixtures with a fixed date (`touch -t 202001010000`), not sleeps — deterministic and instant. When iterating on script + harness together, `git add` the script before judging new case results; the harness reads the staged index copy (commit `89e7067` on `feat/sealed-secrets-key-backup` carries the full fix).
+Age fixtures with a fixed date (`touch -t 202001010000`), not sleeps — deterministic and instant. When iterating on script + harness together, `git add` the script before judging new case results; the harness reads the staged index copy (PR #94 carries the full fix).
 
 ## Related
 
-- [CNPG Nightly Logical Backup Pattern](../conventions/cnpg-nightly-logical-backup-pattern.md) — same script family; its pg_dump orphan sweep is the original instance of this pattern. Its gotcha 4 still describes stranded temps as merely tolerated (the sweep post-dates the doc — refresh candidate).
+- [CNPG Nightly Logical Backup Pattern](../conventions/cnpg-nightly-logical-backup-pattern.md) — same script family; its pg_dump orphan sweep is the original instance of this pattern, documented in its gotcha 4 (refreshed 2026-12-07, cross-linked both ways).
 - [POSIX shell numeric guards must reject leading-zero values](../logic-errors/posix-shell-arithmetic-leading-zero-guard.md) — sibling gotcha in the same POSIX-sh-on-a-CronJob family (the key-export script cites it for its `MAX_EXPORTS` guard).
 - [Pre-Commit Validation Suite](../tooling-decisions/pre-commit-validation-suite.md) — owns the staged-content discipline; the harness staged-index extraction extends it (refresh candidate: still titled "12 Automated Checks").
-- [SealedSecrets master-key backup process](../../docs/sealed-secrets-key-backup.md) — the operator doc this learning corrected (failure-exit vs pod-kill wording).
+- [SealedSecrets master-key backup process](../../sealed-secrets-key-backup.md) — the operator doc this learning corrected (failure-exit vs pod-kill wording).
 - Issues: [#88](https://github.com/Taegost/homelab-k8s/issues/88) (key backup this implements), [#82](https://github.com/Taegost/homelab-k8s/issues/82) (pg_dump fleet whose sweep pioneered the pattern), [#90](https://github.com/Taegost/homelab-k8s/issues/90) (why the stranding was silent: no CronJob-failure alerting).
