@@ -98,6 +98,6 @@ Age fixtures with a fixed date (`touch -t 202001010000`), not sleeps — determi
 
 - [CNPG Nightly Logical Backup Pattern](../conventions/cnpg-nightly-logical-backup-pattern.md) — same script family; its pg_dump orphan sweep is the original instance of this pattern, documented in its gotcha 4 (refreshed 2026-12-07, cross-linked both ways).
 - [POSIX shell numeric guards must reject leading-zero values](../logic-errors/posix-shell-arithmetic-leading-zero-guard.md) — sibling gotcha in the same POSIX-sh-on-a-CronJob family (the key-export script cites it for its `MAX_EXPORTS` guard).
-- [Pre-Commit Validation Suite](../tooling-decisions/pre-commit-validation-suite.md) — owns the staged-content discipline; the harness staged-index extraction extends it (refresh candidate: still titled "12 Automated Checks").
+- [Pre-Commit Validation Suite](../tooling-decisions/pre-commit-validation-suite.md) — owns the staged-content discipline; the harness staged-index extraction extends it (refreshed 2026-12-07 — covers all 15 checks and the four-harness repo test suite).
 - [SealedSecrets master-key backup process](../../sealed-secrets-key-backup.md) — the operator doc this learning corrected (failure-exit vs pod-kill wording).
 - Issues: [#88](https://github.com/Taegost/homelab-k8s/issues/88) (key backup this implements), [#82](https://github.com/Taegost/homelab-k8s/issues/82) (pg_dump fleet whose sweep pioneered the pattern), [#90](https://github.com/Taegost/homelab-k8s/issues/90) (why the stranding was silent: no CronJob-failure alerting).
