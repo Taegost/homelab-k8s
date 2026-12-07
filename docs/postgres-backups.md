@@ -307,6 +307,47 @@ Each app's backup is two manifest files copied from an existing app plus one sch
 
 ---
 
+## Verification record 2026-12-07 (Issue 91, steps 1–3)
+
+Verified against deployed state `fa7d45b` (PR #92). Steps 4 (honcho test restore) and 5 (retention prune) deferred — pending operator walkthrough.
+
+### Step 1 — happy path, manual trigger of all 10 jobs
+
+Each CronJob triggered by hand (`kubectl create job --from=cronjob/<name> -n postgres verify91-<app>`), 2026-12-07 ~10:26 ET. File existence and sizes confirmed independently on the SMB share by a one-off pod mounting all 10 backup PVCs — not just trusted from job logs.
+
+| App | Job result | Dump size (B) | On share |
+|---|---|---|---|
+| manyfold | ✅ exit 0 | 92,610,537 | ✅ |
+| authentik | ✅ exit 0 | 27,808,346 | ✅ |
+| mealie | ✅ exit 0 | 344,437 | ✅ |
+| n8n | ✅ exit 0 | 1,132,242 | ✅ |
+| firefly3 | ✅ exit 0 | 1,381,643 | ✅ |
+| litellm | ✅ exit 0 | 22,871,354 | ✅ |
+| open-webui | ✅ exit 0 | 2,475,322 | ✅ |
+| plane | ✅ exit 0 | 695,905 | ✅ |
+| honcho | ✅ exit 0 | 44,133,255 | ✅ |
+| librechat-rag | ❌ exit 1 — size floor | — (removed) | folder empty |
+
+**Result: 9/10 pass.** The failure is the script working as designed, not a defect — see finding below.
+
+**Finding — `librechat_rag` fails the size floor every night.** The database is *empty*: `langchain_pg_collection` and `langchain_pg_embedding` both hold 0 rows (LibreChat's RAG feature is not in use), so the dump is schema-only at **5,777 bytes**, permanently under the 8,192-byte default floor. Both the nightly run (2026-12-07 03:45 ET) and the manual trigger failed identically, and the folder has never held a dump. Open decision (operator): (a) set `MIN_DUMP_BYTES: "4096"` on the `librechat-rag-db-backup` CronJob so a schema-only dump is green, (b) accept nightly red until RAG is actually used, or (c) suspend the job until then. Until resolved, this job's red state is *expected* — do not mistake it for a regression.
+
+### Step 2 — failure path, bad credentials
+
+One-off Job `verify91-badpw` (ephemeral, not committed): same `db-backup-script` ConfigMap, correct username, deliberately wrong password, `emptyDir` output so the real share is never touched.
+
+- Job **Failed** (exit code 1), `pg_dump: error: ... FATAL: password authentication failed for user "honcho"`
+- Trap fired: `ERROR: backup failed (rc=1) -- removed partial dump /backups/.honcho.APpmOFwfnf` — the hidden `mktemp` temp was removed; no file kept anywhere.
+
+### Step 3 — failure path, undersized floor
+
+One-off Job `verify91-bigfloor` (ephemeral, not committed): real `mealie` backup Job — live credentials, real `mealie-db-backups` PVC — with `MIN_DUMP_BYTES=1073741824` (1 GiB, far above mealie's ~344 KB dump). Mealie's folder held exactly 2 dumps before the run.
+
+- Job **Failed** (exit code 1): `ERROR: dump for mealie is 344437 bytes -- below the MIN_DUMP_BYTES floor (1073741824); removed, failing.`
+- Folder re-listed after: **still exactly the same 2 dumps** — the completed-but-undersized dump never entered the restore pool.
+
+---
+
 ## Recovery expectations
 
 - **RPO: up to ~24 hours per database — assuming that night's run succeeded.** Nightly dumps are the recovery layer — a restore loses everything written since that database's last successful nightly dump. A failed run is not retried until the next night, so after a failure the newest dump can be up to ~48 hours old (failed runs surface only via CronJob/Job status until backup-failure alerting exists — Issue 90). WAL archiving / point-in-time recovery remains deferred indefinitely (unnecessary complexity for now — revisit only if point-in-time recovery becomes a real need).
