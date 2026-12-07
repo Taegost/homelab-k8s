@@ -1,6 +1,6 @@
 # Sealed Secrets
 
-One ArgoCD Application — [`apps/manifests/sealed-secrets.yaml`](../manifests/sealed-secrets.yaml), sync wave `-3` (the lowest in the stack: the controller must run before any app applies a SealedSecret), `prune: true, selfHeal: true` — points at this directory and deploys:
+One ArgoCD Application — [`apps/manifests/sealed-secrets.yaml`](../manifests/sealed-secrets.yaml), sync wave `-3` (lowest wave value in the stack, tied with the operator-CRD Applications: the controller must run before any app applies a SealedSecret), `prune: true, selfHeal: true` — points at this directory and deploys:
 
 - `sealed-secrets-controller.yaml` — the controller itself (static upstream manifest, v0.36.6; upgrade = replace the file, update its version comment, commit)
 - `persistentvolumeclaim-sealed-secrets-key-backup.yaml` — `smb-backups` PVC for the key exports; the resource name IS the share subdirectory, so renaming it relocates the backup history

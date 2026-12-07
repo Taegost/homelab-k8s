@@ -262,7 +262,7 @@ affinity:
 | kube-vip | (pre-cluster, outside repo) | Manual | — |
 | mariadb-operator CRDs | cluster-scoped | Helm | `-3` |
 | Percona MongoDB Operator CRDs | cluster-scoped | Helm | `-3` |
-| Sealed Secrets | `kube-system` | Static manifest | `-2` |
+| Sealed Secrets | `kube-system` | Static manifest | `-3` |
 | cert-manager | `cert-manager` | Helm | `-2` |
 | MetalLB | `metallb-system` | Helm | `-2` |
 | mariadb-operator | `mariadb` | Helm | `-2` |
