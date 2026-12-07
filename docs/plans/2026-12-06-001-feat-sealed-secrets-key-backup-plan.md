@@ -1,6 +1,7 @@
 ---
 title: "feat: SealedSecrets master key backup — monthly export CronJob"
 type: feat
+status: completed
 date: 2026-12-06
 deepened: 2026-12-06
 ---
