@@ -203,6 +203,8 @@ Dumps restore with `pg_restore`. Always restore into a **scratch database** firs
 
 Worked example — restoring the latest `honcho` dump into a scratch database:
 
+**Why the worked example (and every restore TEST) uses `honcho`, not a plain database like `mealie`:** plain databases restore trivially — there is nothing to get wrong. The hard path is the extension-bearing database: `pg_dump` emits `CREATE EXTENSION` statements the app role cannot execute, so a superuser pre-create step is REQUIRED, and it is the only step that can silently break (e.g. after a rebuilt cluster, or if someone "simplifies" the procedure). Testing with `honcho` (pgvector + `btree_gin`) exercises exactly that step; testing with `mealie` would prove only that `pg_restore` runs.
+
 ```bash
 # 1. Get a dump. Either grab the newest file from the Unraid share
 #    (Backups/postgres/honcho-db-backups/) or trigger a fresh one:
@@ -310,7 +312,7 @@ Each app's backup is two manifest files copied from an existing app plus one sch
 
 ## Verification record 2026-12-07 (Issue 91, steps 1–3)
 
-Verified against deployed state `fa7d45b` (PR #92). Steps 4 (honcho test restore) and 5 (retention prune) deferred — pending operator walkthrough.
+Verified against deployed state `fa7d45b` (PR #92), all on 2026-12-07. Steps 1–3 ran first; steps 4–5 after an operator walkthrough settled the procedure (honcho for the restore — extension-bearing hard path; `MAX_BACKUPS` override rather than seeded fake dumps for retention).
 
 ### Step 1 — happy path, manual trigger of all 10 jobs
 
@@ -346,6 +348,41 @@ One-off Job `verify91-bigfloor` (ephemeral, not committed): real `mealie` backup
 
 - Job **Failed** (exit code 1): `ERROR: dump for mealie is 344437 bytes -- below the MIN_DUMP_BYTES floor (1073741824); removed, failing.`
 - Folder re-listed after: **still exactly the same 2 dumps** — the completed-but-undersized dump never entered the restore pool.
+
+### Step 4 — test restore, extension-bearing (`honcho`) — 2026-12-07
+
+Fresh dump triggered first (`honcho-20261207-105149.dump`, 44.4 MB) so live-database drift during the comparison was seconds, not hours. The restore client was a one-off `postgres:18.3` pod with the `honcho-db-backups` PVC mounted read-only (dump read straight off the share — no `kubectl cp` hop) and `PGPASSWORD` injected via `secretKeyRef`, never written into the pod spec.
+
+1. Superuser `CREATE DATABASE honcho_restore_test OWNER honcho` — ✅
+2. Superuser pre-create in scratch: `CREATE EXTENSION vector; CREATE EXTENSION btree_gin;` — ✅ (the step this test exists to prove)
+3. `pg_restore --no-owner --role=honcho -h postgres-rw` as the `honcho` role — completed. **4 errors ignored, all expected and benign:**
+   - 2× `must be owner of extension` on `COMMENT ON EXTENSION` (cosmetic comments; only the extension owner may set them, the objects themselves restored)
+   - `function user_search already exists` + `permission denied for function user_search` — `user_search` is created by CNPG's PgBouncer bootstrap in **every** database, so the dump's copy collides with the pre-existing one; the existing function is the one PgBouncer actually uses, nothing to fix
+   - Expect exactly these 4 on any honcho restore; a DIFFERENT error count or error class is a real problem.
+4. Table inventory: **21/21 tables present**, identical list.
+5. Row counts (actual `COUNT(*)`, both sides):
+
+   | Table | Source (live) | Restored | |
+   |---|---|---|---|
+   | sessions | 293 | 293 | ✅ |
+   | session_peers | 687 | 687 | ✅ |
+   | documents | 420 | 420 | ✅ |
+   | collections | 17 | 17 | ✅ |
+   | peers | 29 | 29 | ✅ |
+   | tenants | 1 | 1 | ✅ |
+   | queue | 49 | 49 | ✅ |
+   | messages | 5513 | 5512 | ✅ at snapshot |
+   | message_embeddings | 5513 | 5512 | ✅ at snapshot |
+
+   The two −1 rows are one message Hermes wrote **after** the dump: the live DB's newest `messages.created_at` (10:52:48 ET) postdates the dump stamp (10:51:49 ET). `messages` and `message_embeddings` moved together — dump internally consistent, restore exact at snapshot.
+6. Scratch DB dropped, pods/jobs deleted. ✅
+
+### Step 5 — retention prune (`MAX_BACKUPS` override) — 2026-12-07
+
+Operator choice: override `MAX_BACKUPS` on a real run instead of pre-seeding fake dumps — same prune arithmetic at 2 as at 14, and nothing synthetic ever touches the restore pool. Mealie folder held 2 real dumps; one-off Job ran the real backup with `MAX_BACKUPS=2`:
+
+- Job green: `Backup OK: db=mealie file=/backups/mealie-20261207-105602.dump size=344437B retained=2`
+- Folder after: exactly 2 files — the new dump (10:56 ET) plus the prior one (10:26 ET); the OLDEST (01:30 ET nightly) was pruned. Newest-`MAX_BACKUPS`-kept semantics confirmed on the share, not just in the log.
 
 ---
 
