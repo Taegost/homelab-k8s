@@ -120,7 +120,7 @@ This backup is **automated**: a monthly CronJob (`sealed-secrets-key-export`, `k
 
 > ⚠️ If you lose the private key and rebuild your cluster, all existing `SealedSecret` manifests become permanently unrecoverable. You would need to re-encrypt every secret from scratch.
 
-**Back up the private key immediately after the controller is first deployed**, and again after each key rotation (see [Key Rotation](#key-rotation) below).
+The automated export covers routine backup — including rotations, since the selector captures every key generation. Use the manual command below only as an escape hatch (for example, a broken CronJob) or to capture a rotation immediately rather than waiting for the next monthly run.
 
 The backup file contains both the public and private keys together — there is no need to back them up separately.
 
@@ -131,7 +131,7 @@ kubectl get secret \
   -o yaml > main.key
 ```
 
-Store `main.key` in a secure location **outside** this repository (e.g. Bitwarden). Delete the local copy after storing it securely.
+The file is plaintext key material: keep it **outside** this repository, move it only over a channel you trust for secrets, and delete the local copy immediately after. The authoritative backup is the automated export — [sealed-secrets-key-backup.md](sealed-secrets-key-backup.md).
 
 ---
 
@@ -169,7 +169,7 @@ rm main.key
 
 The Sealed Secrets controller automatically generates a new key pair every **30 days**. The old keys are retained and marked active, so existing `SealedSecret` resources continue to decrypt without any changes on your part.
 
-However, this means your backup goes stale over time. **Re-run the backup command after each key rotation** to ensure your Bitwarden copy covers all active keys:
+However, this means the newest generation is in **no** backup until the next monthly export succeeds. To capture a rotation **immediately**, trigger a manual export ([sealed-secrets-key-backup.md](sealed-secrets-key-backup.md#triggering-a-run-manually)) — or run the ad-hoc command:
 
 ```bash
 kubectl get secret \

@@ -50,7 +50,12 @@
 #     published, both temps cleaned by the trap.
 #   - Case 9 stubs ls (second PATH dir, case-scoped, exits 2) to fail
 #     directory enumeration -- exactly the STUBLB pattern in
-#     test-db-backup.sh.
+#     test-db-backup.sh. Case 10 stubs rm the same way to fail ONLY the
+#     prune removal of published main-*.key* paths (hidden temp cleanup
+#     still delegates, so the trap keeps working). Case 11 seeds stranded
+#     hidden temps -- one pair mtime-aged past the sweep's +60min, one
+#     fresh -- and pins the startup sweep: stale pair reaped, fresh temp
+#     untouched.
 #   - Every case runs the extracted script via `sh`, mirroring production
 #     (`sh /scripts/sealed-secrets-key-export.sh` -- ConfigMap volumes
 #     mount files 0644, non-executable).
@@ -61,7 +66,7 @@
 # Usage: ./tests/test-sealed-secrets-key-export.sh   (the pre-commit hook
 #        invokes it via bash; the script is POSIX and runs the same under
 #        dash and sh)
-# Case total: 10 (one begin_case per PASS line -- keep this in step when
+# Case total: 12 (one begin_case per PASS line -- keep this in step when
 # adding or removing cases).
 # Runtime budget: ~6 seconds on one core (case 7 sleeps 1.1s between its
 # five runs so the second-granularity UTC stamps differ).
@@ -312,6 +317,25 @@ exit 2
 EOF
 chmod 0755 "$STUBLB/ls"
 
+# rm stub for the prune-removal-failure case: fails ONLY removals of
+# published export paths (main-*.key / main-*.key.sha256 -- the prune
+# targets) and delegates everything else to the real /bin/rm. The EXIT
+# trap's cleanup removes HIDDEN temps (.main.* names), which never match
+# the case patterns, so trap cleanup keeps working and count_tmp stays 0.
+STUBRM="$WORK/bin-rmfail"
+mkdir -p "$STUBRM"
+cat > "$STUBRM/rm" <<'EOF'
+#!/bin/sh
+# test stub: fail exactly the prune removals of published exports.
+for a in "$@"; do
+    case "$a" in
+        */main-*.key|*/main-*.key.sha256) exit 1 ;;
+    esac
+done
+exec /bin/rm "$@"
+EOF
+chmod 0755 "$STUBRM/rm"
+
 # Per-invocation configuration, defaulted for the common (happy) case;
 # each case overrides only what it tests.
 CFG_MAX=3
@@ -552,6 +576,57 @@ if grep -q 'Backup OK:' "$LOG"; then
     a_fail "red run printed a success summary"
 fi
 verify_pairs
+end_case
+
+# --- Case 10: prune REMOVAL failure keeps the new export -----------------------------
+
+begin_case "prune rm failure exits 1, keeps everything, no temps stranded"
+BDIR="$WORK/c10"; mkdir -p "$BDIR"
+# Seed three export pairs so the new run's prune has real surplus to
+# remove; checksums computed for real so verify_pairs stays honest.
+for stamp in 20260101T000000Z 20260201T000000Z 20260301T000000Z; do
+    echo "seed-$stamp" > "$BDIR/main-$stamp.key"
+    ( cd "$BDIR" && sha256sum "main-$stamp.key" > "main-$stamp.key.sha256" )
+done
+CFG_MAX=2 CFG_ITEMS=2 CFG_RC=0 CFG_MISSING="" CFG_MARKER=""
+STUBPATH="$STUBBIN:$STUBRM"
+rc=0; invoke || rc=$?
+STUBPATH="$STUBBIN"
+# The rm stub refuses the first prune removal: red job, the just-published
+# pair KEPT (and the older seeds too -- rm fails before removing any), no
+# hidden temps stranded (the trap's rm delegates to the real one).
+a_rc 1 "$rc" "prune removal failure surfaces"
+a_grep "retention prune failed" "$LOG" "prune-failure message"
+a_grep "KEPT" "$LOG" "kept-export notice"
+if grep -q 'Backup OK:' "$LOG"; then
+    a_fail "red run printed a success summary"
+fi
+a_eq 4 "$(count_exports)" "export count (3 seeds + 1 new, prune refused)"
+a_eq 4 "$(count_checksums)" "checksum count (3 seeds + 1 new)"
+a_eq 0 "$(count_tmp)" "hidden temp count (trap rm delegated to real rm)"
+verify_pairs
+end_case
+
+# --- Case 11: stale-temp sweep -------------------------------------------------------
+
+begin_case "stale-temp sweep removes killed-run temps, keeps fresh ones"
+BDIR="$WORK/c11"; mkdir -p "$BDIR"
+# Seed the shape a killed pod leaves behind: one OLD hidden pair (stranded
+# by a kill weeks ago -- mtime aged far past the sweep's +60min via a fixed
+# touch -t date) and one FRESH temp (< 60 min old, the shape a live
+# concurrent run would own, which the sweep must NOT touch).
+echo oldkey > "$BDIR/.main.STRANDEDOLD"
+echo oldsum > "$BDIR/.main.sha256.STRANDEDOLD"
+touch -t 202001010000 "$BDIR/.main.STRANDEDOLD" "$BDIR/.main.sha256.STRANDEDOLD"
+echo fresh > "$BDIR/.main.FRESHTEMP"
+CFG_MAX=3 CFG_ITEMS=2 CFG_RC=0 CFG_MISSING="" CFG_MARKER=""
+rc=0; invoke || rc=$?
+a_rc 0 "$rc" "sweep run stays green"
+a_grep "Backup OK:" "$LOG" "success summary"
+[ -e "$BDIR/.main.STRANDEDOLD" ] && a_fail "stale key temp survived the sweep"
+[ -e "$BDIR/.main.sha256.STRANDEDOLD" ] && a_fail "stale checksum temp survived the sweep"
+[ -e "$BDIR/.main.FRESHTEMP" ] || a_fail "fresh temp was reaped (sweep must only touch +60min files)"
+a_eq 1 "$(count_exports)" "published export count"
 end_case
 
 # --- Summary ------------------------------------------------------------------------

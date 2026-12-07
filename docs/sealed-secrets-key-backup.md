@@ -13,7 +13,7 @@ One CronJob, one linear data flow:
 - **CronJob:** `sealed-secrets-key-export` ([apps/sealed-secrets/cronjob-sealed-secrets-key-export.yaml](../apps/sealed-secrets/cronjob-sealed-secrets-key-export.yaml)), monthly on the 1st at 05:00 ET. It syncs through the existing `sealed-secrets` ArgoCD Application alongside the controller; the four backup files are wave 0 (ArgoCD's default), so none of them carries a sync-wave annotation.
 - **What is exported:** every Secret in `kube-system` carrying the label `sealedsecrets.bitnami.com/sealed-secrets-key`, as a single `kubectl get secret -o yaml` `v1/List`. The controller rotates its key pair every 30 days and **never garbage-collects old generations** (old SealedSecrets must stay decryptable), so the selector output contains every key ever created — 8 generations live at time of writing (2026-12). One export is therefore enough to decrypt every SealedSecret ever committed.
 - **Script:** ConfigMap `sealed-secrets-key-export` ([apps/sealed-secrets/configmap-sealed-secrets-key-export.yaml](../apps/sealed-secrets/configmap-sealed-secrets-key-export.yaml)), key `sealed-secrets-key-export.sh`, mounted at `/scripts` and invoked as `sh /scripts/sealed-secrets-key-export.sh` — through `sh` because ConfigMap volumes mount files non-executable at mode 0644. Guards, in order: `MAX_EXPORTS` must be a positive integer without leading zeros (dash octal hazard); a selector matching zero secrets fails the job loudly — an empty export is a worthless backup, and a 403'd run produces the same zero output, so RBAC/auth breakage cannot pass silently; every item in the List must carry the key label (self-certification — the Role can read all `kube-system` secrets, so the script proves it archived the right ones); only then is anything published.
-- **Atomic publish, order pinned:** the export never exists under its final name until it is complete. Both files are written to hidden same-directory `mktemp` temps and promoted by single renames — key first, checksum second. Every failure path deletes the temps before exiting non-zero; a green job always means a complete key+checksum pair exists. Stdout carries counts and paths only, never key material (job logs persist and are readable by anyone with pod-log access in `kube-system`).
+- **Atomic publish, order pinned:** the export never exists under its final name until it is complete. Both files are written to hidden same-directory `mktemp` temps and promoted by single renames — key first, checksum second. Every failure *exit* deletes the temps before exiting non-zero; a green job always means a complete key+checksum pair exists. (A pod *kill* — deadline fire, node reboot, OOM — runs no trap and strands the temps; the next run's startup sweep removes files older than 60 minutes, well past this seconds-long job's deadline.) Stdout carries counts and paths only, never key material (job logs persist and are readable by anyone with pod-log access in `kube-system`).
 - **Checksum:** each export lands with a `main-<stamp>.key.sha256` beside it, computed and published by the same script immediately after the key — not a sidecar container or second job. The checksum names the bare basename (`sha256sum -c` format), so the pair verifies wherever the two files are copied together.
 - **Identity:** a dedicated ServiceAccount/Role/RoleBinding trio, all named `sealed-secrets-key-backup` ([apps/sealed-secrets/rbac-sealed-secrets-key-backup.yaml](../apps/sealed-secrets/rbac-sealed-secrets-key-backup.yaml)): `get`+`list` on `secrets` in `kube-system` only — never a ClusterRole, no write verbs anywhere. The pod's automounted SA token is its only auth (no kubeconfig Secret to rot); the ServiceAccount is single-purpose and must never be bound to another workload.
 - **Image:** `docker.io/alpine/kubectl:1.35.3` — exact-version-pinned and coupled to the cluster version (see [Upgrades](#upgrades-k3s-coupling)).
@@ -69,7 +69,9 @@ The exports are **plaintext private keys** on the Unraid `Backups` share. The sh
 
 This boundary is **accepted for the on-NAS copy** — it is the homelab's standard backup share model, the same accepted boundary as the pg_dump dumps (see "Trust boundary (accepted)" in [postgres-backups.md](postgres-backups.md)). It is NOT acceptable offsite: **any** offsite copy — the future restic/B2 shipper ([Issue #85](https://github.com/Taegost/homelab-k8s/issues/85)) — MUST be encrypted client-side before upload. The export format provides no confidentiality whatsoever.
 
-**The checksum's honest limits.** `main-<stamp>.key.sha256` detects corruption and unsophisticated tampering — a truncated transfer, a bit-flip, a clumsy edit. It does **not** detect an attacker who controls the share and rewrites both files: a checksum written by the same hand as the key proves nothing against that attacker. The complementary control is the offline-unseal drill ([Issue #86](https://github.com/Taegost/homelab-k8s/issues/86)): prove a retained export actually decrypts a known-good SealedSecret, entirely offline (the command is step 6 of the [Restore procedure](#restore-procedure)). **Re-run that drill periodically, not once** — the checksum's blind spot is exactly the drill's strength.
+**One location until Issue #85.** Until that offsite shipper exists, these exports live **only on the Unraid NAS** — losing the NAS along with the cluster loses the only key backups. The pg_dumps on the same share carry the identical shared-SPOF caveat ([disaster-recovery.md](disaster-recovery.md)); offsite-encrypted copies are the fix for both.
+
+**The checksum's honest limits.** `main-<stamp>.key.sha256` detects corruption and unsophisticated tampering — a truncated transfer, a bit-flip, a clumsy edit. It does **not** detect an attacker who controls the share and rewrites both files: a checksum written by the same hand as the key proves nothing against that attacker. The complementary control is the offline-unseal drill ([Issue #86](https://github.com/Taegost/homelab-k8s/issues/86)): prove a retained export actually decrypts a known-good SealedSecret, entirely offline (the command is step 7 of the [Restore procedure](#restore-procedure)). **Re-run that drill periodically, not once** — the checksum's blind spot is exactly the drill's strength.
 
 ---
 
@@ -121,7 +123,13 @@ The full end-to-end drill (executing this against a scratch cluster) is [Issue #
 
 5. **Fleet-wide check.** Every ArgoCD application must reach `Synced` / `Healthy`. Any application failing with a `SealedSecret` decryption error means a **missing key generation** — a key created after the newest retained export (see [Staleness](#staleness)). The fix is to re-seal that secret from app-held plaintext per "Updating a Sealed Secret" in [sealed-secrets.md](sealed-secrets.md) and commit.
 
-6. **Offline proof (no cluster needed).** Any retained export can be proven against any committed SealedSecret, entirely offline:
+6. **Back up the post-restore state — do not skip.** The rebuild ordering guarantees the controller generated a **new** key before the export was applied, and every step-5 re-seal was encrypted against that generated key. Until an export captures it, it exists only in-cluster — a cluster+share loss in that window makes exactly the re-sealed secrets permanently undecryptable. Trigger a manual export now instead of waiting out the monthly window (the CronJob exists by this point: the fleet-wide check means the `sealed-secrets` Application has synced):
+
+   ```bash
+   kubectl create job --from=cronjob/sealed-secrets-key-export -n kube-system post-restore-key-export
+   ```
+
+7. **Offline proof (no cluster needed).** Any retained export can be proven against any committed SealedSecret, entirely offline:
 
    ```bash
    kubeseal --recovery-unseal --recovery-private-key main-<stamp>.key < apps/<any-app>/sealedsecret-*.yaml
@@ -129,7 +137,7 @@ The full end-to-end drill (executing this against a scratch cluster) is [Issue #
 
    renders the plaintext `Secret`. This is also the tamper control from [Trust boundary (accepted)](#trust-boundary-accepted): re-run it periodically against a retained export, because a checksum pair rewritten by an attacker who controls the share passes `sha256sum -c` trivially.
 
-7. **Clean up.** `rm` the retrieved key and checksum files once the restore is confirmed — plaintext private keys do not linger on workstations.
+8. **Clean up.** `rm` the retrieved key and checksum files once the restore is confirmed — plaintext private keys do not linger on workstations.
 
 ---
 

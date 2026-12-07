@@ -323,17 +323,19 @@ homelab-k8s/
 ├── archived/                     # Removed configs kept for reference
 ├── bootstrap/                    # Manual bootstrap guide (README.md)
 ├── docs/
-│   ├── argocd-ha-migration.md    # Steps to enable ArgoCD HA
-│   ├── disaster-recovery.md      # Full cluster rebuild sequence
-│   ├── mariadb-runbooks.md       # New app + migration workflows for MariaDB
+│   ├── argocd-ha-migration.md       # Steps to enable ArgoCD HA
+│   ├── cluster-upgrades.md          # k3s upgrade runbook + version-coupled artifact pins
+│   ├── disaster-recovery.md         # Full cluster rebuild sequence
+│   ├── mariadb-runbooks.md          # New app + migration workflows for MariaDB
 │   ├── migration-traefik-docker.md
-│   ├── mongodb-runbooks.md       # New app + migration workflows for MongoDB
-│   ├── n8n-ha-migration.md       # n8n HA migration guide (S3, queue mode)
-│   ├── postgres-backups.md       # Nightly pg_dump backups (schedule, restore, new-app steps)
-│   ├── postgres-runbooks.md      # New app + migration workflows for CNPG
-│   ├── sealed-secrets.md         # Full sealed secrets workflow
-│   ├── storage.md                # Longhorn PVC utilisation and trim job docs
-│   ├── troubleshooting.md        # DNS, networking, and known gotchas
+│   ├── mongodb-runbooks.md          # New app + migration workflows for MongoDB
+│   ├── n8n-ha-migration.md          # n8n HA migration guide (S3, queue mode)
+│   ├── postgres-backups.md          # Nightly pg_dump backups (schedule, restore, new-app steps)
+│   ├── postgres-runbooks.md         # New app + migration workflows for CNPG
+│   ├── sealed-secrets-key-backup.md # Monthly master-key export (schedule, retention, restore)
+│   ├── sealed-secrets.md            # Full sealed secrets workflow
+│   ├── storage.md                   # Longhorn PVC utilisation and trim job docs
+│   ├── troubleshooting.md           # DNS, networking, and known gotchas
 │   ├── brainstorms/              # Requirements and brainstorming documents
 │   ├── plans/                    # Implementation plans
 │   └── solutions/                # Documented solutions to past problems (bugs, best practices, patterns), organized by category with YAML frontmatter (module, tags, problem_type)

@@ -21,4 +21,5 @@ Condensed — the full-length procedure (including the offline `kubeseal --recov
 3. Apply the newest **verified** export to `kube-system` — before the controller first starts on a fresh cluster; on a cluster where the controller is already running, apply it and restart the controller: `kubectl delete pod -n kube-system -l name=sealed-secrets-controller`
 4. Confirm the controller logs show `registered private key` — **not** `new key written`.
 5. Fleet-wide: every ArgoCD app reaches `Synced`. Any `SealedSecret` decryption error means a missing key generation — re-seal that secret from app-held plaintext ([`docs/sealed-secrets.md`](../../docs/sealed-secrets.md)).
-6. `rm` the retrieved files — they are plaintext private keys.
+6. Trigger a fresh export so the controller-generated key (and any step-5 re-seals against it) is captured **now**, not next month: `kubectl create job --from=cronjob/sealed-secrets-key-export -n kube-system post-restore-key-export`
+7. `rm` the retrieved files — they are plaintext private keys.

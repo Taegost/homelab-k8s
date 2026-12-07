@@ -7,14 +7,14 @@ This document covers how to fully restore this cluster from scratch using only t
 ArgoCD manages all application state from this Git repository. As long as you have:
 
 1. This repository (public on GitHub — always available)
-2. The Sealed Secrets private key backup (automated monthly exports to the Unraid `Backups` share — timestamped history with configurable retention, see [`docs/sealed-secrets-key-backup.md`](sealed-secrets-key-backup.md))
+2. The Sealed Secrets private key backup (automated monthly exports to the Unraid `Backups` share — timestamped history with configurable retention, see [`docs/sealed-secrets-key-backup.md`](sealed-secrets-key-backup.md). Until the Issue #85 offsite shipper exists these exports live **only on that NAS** — losing the NAS along with the cluster loses the only key backups)
 3. A working k3s cluster with kube-vip installed
 
 ...you can restore the entire stack with no manual re-configuration.
 
 What is **not** restored automatically:
 - Persistent volume data (Longhorn snapshots / NFS data must be backed up separately)
-- The Sealed Secrets private key itself (you must restore this from external backup)
+- The Sealed Secrets private key itself (restore it manually from the NAS export — Step 3 below)
 
 ---
 
