@@ -7,14 +7,14 @@ This document covers how to fully restore this cluster from scratch using only t
 ArgoCD manages all application state from this Git repository. As long as you have:
 
 1. This repository (public on GitHub — always available)
-2. The Sealed Secrets private key backup (`main.key`, stored in Bitwarden)
+2. The Sealed Secrets private key backup (automated monthly exports to the Unraid `Backups` share — timestamped history with configurable retention, see [`docs/sealed-secrets-key-backup.md`](sealed-secrets-key-backup.md). Until the Issue #85 offsite shipper exists these exports live **only on that NAS** — losing the NAS along with the cluster loses the only key backups)
 3. A working k3s cluster with kube-vip installed
 
 ...you can restore the entire stack with no manual re-configuration.
 
 What is **not** restored automatically:
 - Persistent volume data (Longhorn snapshots / NFS data must be backed up separately)
-- The Sealed Secrets private key itself (you must restore this from external backup)
+- The Sealed Secrets private key itself (restore it manually from the NAS export — Step 3 below)
 
 ---
 
@@ -44,8 +44,14 @@ kubectl rollout status deployment sealed-secrets-controller -n kube-system
 With the controller running, apply your backed-up key. This must happen **before** ArgoCD syncs any `SealedSecret` resources — if the controller generates a new key before the backup is restored, it will be unable to decrypt any existing `SealedSecret` manifests.
 
 ```bash
-# Retrieve main.key from Bitwarden and save it locally (do NOT commit this file)
-kubectl apply -f main.key
+# Retrieve the newest main-<stamp>.key AND its main-<stamp>.key.sha256 from
+# //firebird.lan/Backups/kube-system/sealed-secrets-key-backup/ and save them
+# locally (do NOT commit these files). VERIFY the checksum BEFORE applying —
+# run it beside the key file. On mismatch the export is untrusted: do NOT
+# apply it; fall back to the next-most-recent retained export whose checksum
+# verifies. The && gate is load-bearing: pasted as two separate commands, the
+# apply would run even when the checksum FAILED.
+sha256sum -c main-<stamp>.key.sha256 && kubectl apply -f main-<stamp>.key
 ```
 
 Then force the controller to restart so it loads the restored key rather than any auto-generated one:
@@ -62,10 +68,10 @@ kubectl logs -n kube-system -l name=sealed-secrets-controller | grep -i key
 # Look for: "registered private key" — not "new key written"
 ```
 
-Delete the local copy of the key file after confirming the restore succeeded:
+Delete the local copies of the key and checksum files after confirming the restore succeeded:
 
 ```bash
-rm main.key
+rm main-<stamp>.key main-<stamp>.key.sha256
 ```
 
 ### Step 4 — Re-run the remaining bootstrap steps
@@ -123,6 +129,6 @@ NFS-backed volumes (used for large media libraries) are not replicated by Kubern
 
 | Item | Location |
 |------|---------|
-| Sealed Secrets private key (`main.key`) | Bitwarden vault |
+| Sealed Secrets master keys | Automated monthly exports: `//firebird.lan/Backups/kube-system/sealed-secrets-key-backup/` (see [`docs/sealed-secrets-key-backup.md`](sealed-secrets-key-backup.md)) |
 | GitHub repository | https://github.com/Taegost/homelab-k8s |
 | Cluster node IPs | See [`bootstrap/README.md`](../bootstrap/README.md) |

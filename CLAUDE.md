@@ -87,7 +87,9 @@ Before implementing any change, read the relevant documentation first:
 - **New app deployment with MariaDB database** → `docs/mariadb-runbooks.md`
 - **New app deployment with MongoDB database** → `docs/mongodb-runbooks.md`
 - **Secrets workflow** → `docs/sealed-secrets.md`
+- **SealedSecrets key backup process (schedule, export, retention, restore)** → `docs/sealed-secrets-key-backup.md`
 - **Cluster recovery or node loss** → `docs/disaster-recovery.md`
+- **Cluster / k3s upgrades (procedure + version-coupled pins)** → `docs/cluster-upgrades.md`
 - **DNS or networking issues** → `docs/troubleshooting.md`
 - **Storage utilisation or trim jobs** → `docs/storage.md`
 - **External service routing** → `apps/traefik/external/README.md`
@@ -129,7 +131,7 @@ The hook runs these checks (scripts at `.claude/skills/homelab-validate/scripts/
 | SMB iocharset | `smb-iocharset-check.sh` | SMB StorageClass/PV missing `iocharset=utf8` in mountOptions |
 | CronJob schedule | `cronjob-schedule-check.sh` | CronJob scheduled inside the 02:00–02:59 ET DST spring-forward dead hour — Kubernetes silently skips that fire once a year (hourly jobs and absent `timeZone` warn, non-blocking) |
 | Postgres version pin | `postgres-version-pin-check.sh` | Backup CronJob image tag not exactly matching the CNPG cluster `imageName` (a pg_dump older than the server major breaks every nightly dump with no alerting) |
-| Repo test suite | `tests/test-db-backup.sh`, `tests/test-cronjob-schedule-check.sh`, `tests/test-postgres-version-pin-check.sh` (live in the repo `tests/` dir; all three re-run together as one suite) | Behavior regressions in the nightly pg_dump script (`MAX_BACKUPS`/`MIN_DUMP_BYTES` guard matrix, atomic publish — failures before publication leave no `*.dump` (a SIGKILL strands only the hidden temp), size floor, prune failure keeps tonight's published dump), the CronJob dead-hour check (hour-expansion matrix incl. wraparound ranges, FAIL/WARN severity boundaries, `US/Eastern` alias), or the version-pin check (exact lockstep, digest-pin rejection, pairwise mode without a cluster manifest) |
+| Repo test suite | `tests/test-db-backup.sh`, `tests/test-sealed-secrets-key-export.sh`, `tests/test-cronjob-schedule-check.sh`, `tests/test-postgres-version-pin-check.sh` (live in the repo `tests/` dir; all four re-run together as one suite) | Behavior regressions in the nightly pg_dump script (`MAX_BACKUPS`/`MIN_DUMP_BYTES` guard matrix, atomic publish — failures before publication leave no `*.dump` (a SIGKILL strands only the hidden temp), size floor, prune failure keeps tonight's published dump), the SealedSecrets key-export script (`MAX_EXPORTS` guard matrix, zero-match/403/self-certification failure paths publish nothing, atomic key-before-checksum publish ordering, prune matrix at retention 3, sha256sum failure reddens before publish — the empty-hash green-job bug class), the CronJob dead-hour check (hour-expansion matrix incl. wraparound ranges, FAIL/WARN severity boundaries, `US/Eastern` alias), or the version-pin check (exact lockstep, digest-pin rejection, pairwise mode without a cluster manifest) |
 
 The same suite can be invoked manually: `/homelab-validate`
 
@@ -137,10 +139,12 @@ The IngressRoute, Longhorn fsGroup, NetworkPolicy, probe timeout, capability,
 env injection, Postgres version-pin, and repo test suite checks run
 conditionally — they only fire when `ingressroute`, `persistentvolumeclaim`,
 `networkpolicy`, `deployment`, the CNPG cluster / `cronjob-*-db-backup` files,
-or the backup script ConfigMap / any `tests/` harness / either covered check
-script (`cronjob-schedule-check.sh`, `postgres-version-pin-check.sh`) are
-staged. Staging any of the test-suite triggers re-runs all three harnesses
-(`tests/test-*.sh`) together, not just the one whose trigger fired. The
+or either backup script ConfigMap (`configmap-db-backup-script.yaml`,
+`configmap-sealed-secrets-key-export.yaml`) / any `tests/` harness / either
+covered check script (`cronjob-schedule-check.sh`,
+`postgres-version-pin-check.sh`) are staged. Staging any of the test-suite
+triggers re-runs all four harnesses (`tests/test-*.sh`) together, not just
+the one whose trigger fired. The
 other seven checks (sync waves, YAML validity, plaintext
 secrets, secret templates, :latest tag guard, SMB iocharset, CronJob schedule)
 run on every commit that touches `.yaml` or `.yml` files. The SMB iocharset and CronJob
@@ -258,7 +262,8 @@ affinity:
 | kube-vip | (pre-cluster, outside repo) | Manual | — |
 | mariadb-operator CRDs | cluster-scoped | Helm | `-3` |
 | Percona MongoDB Operator CRDs | cluster-scoped | Helm | `-3` |
-| Sealed Secrets | `kube-system` | Static manifest | `-2` |
+| Sealed Secrets | `kube-system` | Static manifest | `-3` |
+| SealedSecrets key backup | `kube-system` | Static manifests | `0` |
 | cert-manager | `cert-manager` | Helm | `-2` |
 | MetalLB | `metallb-system` | Helm | `-2` |
 | mariadb-operator | `mariadb` | Helm | `-2` |
@@ -310,6 +315,7 @@ homelab-k8s/
 │   ├── plane/                    # Plane CE — project management (issues, cycles, views)
 │   ├── postgres/                 # CNPG Cluster CRD + managed roles
 │   ├── sealed-secrets/           # Sealed Secrets controller manifest
+│   ├── sealed-secrets-key-backup/ # Master-key backup workload (PVC, RBAC, script ConfigMap, CronJob) — own Application, must order after smb-csi
 │   ├── searxng/                  # SearXNG meta search engine
 │   ├── smb-csi/                  # SMB CSI driver Helm values + credentials
 │   ├── traefik/                  # Helm values + middlewares/ + certificates/ + IngressRoutes
@@ -319,17 +325,19 @@ homelab-k8s/
 ├── archived/                     # Removed configs kept for reference
 ├── bootstrap/                    # Manual bootstrap guide (README.md)
 ├── docs/
-│   ├── argocd-ha-migration.md    # Steps to enable ArgoCD HA
-│   ├── disaster-recovery.md      # Full cluster rebuild sequence
-│   ├── mariadb-runbooks.md       # New app + migration workflows for MariaDB
+│   ├── argocd-ha-migration.md       # Steps to enable ArgoCD HA
+│   ├── cluster-upgrades.md          # k3s upgrade runbook + version-coupled artifact pins
+│   ├── disaster-recovery.md         # Full cluster rebuild sequence
+│   ├── mariadb-runbooks.md          # New app + migration workflows for MariaDB
 │   ├── migration-traefik-docker.md
-│   ├── mongodb-runbooks.md       # New app + migration workflows for MongoDB
-│   ├── n8n-ha-migration.md       # n8n HA migration guide (S3, queue mode)
-│   ├── postgres-backups.md       # Nightly pg_dump backups (schedule, restore, new-app steps)
-│   ├── postgres-runbooks.md      # New app + migration workflows for CNPG
-│   ├── sealed-secrets.md         # Full sealed secrets workflow
-│   ├── storage.md                # Longhorn PVC utilisation and trim job docs
-│   ├── troubleshooting.md        # DNS, networking, and known gotchas
+│   ├── mongodb-runbooks.md          # New app + migration workflows for MongoDB
+│   ├── n8n-ha-migration.md          # n8n HA migration guide (S3, queue mode)
+│   ├── postgres-backups.md          # Nightly pg_dump backups (schedule, restore, new-app steps)
+│   ├── postgres-runbooks.md         # New app + migration workflows for CNPG
+│   ├── sealed-secrets-key-backup.md # Monthly master-key export (schedule, retention, restore)
+│   ├── sealed-secrets.md            # Full sealed secrets workflow
+│   ├── storage.md                   # Longhorn PVC utilisation and trim job docs
+│   ├── troubleshooting.md           # DNS, networking, and known gotchas
 │   ├── brainstorms/              # Requirements and brainstorming documents
 │   ├── plans/                    # Implementation plans
 │   └── solutions/                # Documented solutions to past problems (bugs, best practices, patterns), organized by category with YAML frontmatter (module, tags, problem_type)
