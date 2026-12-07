@@ -263,6 +263,7 @@ affinity:
 | mariadb-operator CRDs | cluster-scoped | Helm | `-3` |
 | Percona MongoDB Operator CRDs | cluster-scoped | Helm | `-3` |
 | Sealed Secrets | `kube-system` | Static manifest | `-3` |
+| SealedSecrets key backup | `kube-system` | Static manifests | `0` |
 | cert-manager | `cert-manager` | Helm | `-2` |
 | MetalLB | `metallb-system` | Helm | `-2` |
 | mariadb-operator | `mariadb` | Helm | `-2` |
@@ -313,7 +314,8 @@ homelab-k8s/
 │   ├── open-webui/               # Open WebUI AI chat interface
 │   ├── plane/                    # Plane CE — project management (issues, cycles, views)
 │   ├── postgres/                 # CNPG Cluster CRD + managed roles
-│   ├── sealed-secrets/           # Sealed Secrets controller manifest + master-key backup workload (PVC, RBAC, script ConfigMap, CronJob)
+│   ├── sealed-secrets/           # Sealed Secrets controller manifest
+│   ├── sealed-secrets-key-backup/ # Master-key backup workload (PVC, RBAC, script ConfigMap, CronJob) — own Application, must order after smb-csi
 │   ├── searxng/                  # SearXNG meta search engine
 │   ├── smb-csi/                  # SMB CSI driver Helm values + credentials
 │   ├── traefik/                  # Helm values + middlewares/ + certificates/ + IngressRoutes

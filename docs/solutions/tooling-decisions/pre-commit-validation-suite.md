@@ -79,7 +79,7 @@ ln -sf ../../.githooks/pre-commit .git/hooks/pre-commit
 .claude/skills/homelab-validate/scripts/postgres-version-pin-check.sh
 ```
 
-The four behavior harnesses live in `tests/` (`test-db-backup.sh`, `test-sealed-secrets-key-export.sh`, `test-cronjob-schedule-check.sh`, `test-postgres-version-pin-check.sh`) — the two check-script harnesses must run through the hook's index-snapshot flow (item 15 in `.githooks/pre-commit`), not bare from the working tree.
+The four behavior harnesses live in `tests/` (`test-db-backup.sh`, `test-sealed-secrets-key-export.sh`, `test-cronjob-schedule-check.sh`, `test-postgres-version-pin-check.sh`) — all four must run through the hook's index-snapshot flow (item 15 in `.githooks/pre-commit`), never bare from the working tree: the snapshot materializes the harnesses, both covered check scripts, AND both backup-script ConfigMaps from the index, so a harness or ConfigMap staged broken while its working-tree copy is already fixed cannot pass the suite.
 
 ### Bypass variables
 

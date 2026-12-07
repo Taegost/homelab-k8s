@@ -1,7 +1,7 @@
 #!/bin/sh
 # tests/test-sealed-secrets-key-export.sh -- behavior tests for the
 # Sealed Secrets master-key export script
-# (apps/sealed-secrets/configmap-sealed-secrets-key-export.yaml).
+# (apps/sealed-secrets-key-backup/configmap-sealed-secrets-key-export.yaml).
 #
 # WHY THIS EXISTS (plan 2026-12-06-001, U1/U1.D2): the export script's
 # guarantees -- config guards, zero-match loudness, label
@@ -55,7 +55,14 @@
 #     still delegates, so the trap keeps working). Case 11 seeds stranded
 #     hidden temps -- one pair mtime-aged past the sweep's +60min, one
 #     fresh -- and pins the startup sweep: stale pair reaped, fresh temp
-#     untouched.
+#     untouched. Case 12 pins the same grace against INCOMPLETE
+#     PUBLICATIONS: an aged orphan key (no checksum) is reaped and never
+#     consumes a retention slot, a fresh one is left for a later run, and
+#     only complete pairs count toward MAX_EXPORTS. Case 13 pins the
+#     per-item metadata strip (resourceVersion/uid/creationTimestamp
+#     absent from the published export -- an unstripped List cannot be
+#     applied on a fresh cluster). Case 14 runs the prune with a SPACE in
+#     BACKUP_DIR -- the delete loop must keep full paths intact.
 #   - Every case runs the extracted script via `sh`, mirroring production
 #     (`sh /scripts/sealed-secrets-key-export.sh` -- ConfigMap volumes
 #     mount files 0644, non-executable).
@@ -66,7 +73,7 @@
 # Usage: ./tests/test-sealed-secrets-key-export.sh   (the pre-commit hook
 #        invokes it via bash; the script is POSIX and runs the same under
 #        dash and sh)
-# Case total: 12 (one begin_case per PASS line -- keep this in step when
+# Case total: 15 (one begin_case per PASS line -- keep this in step when
 # adding or removing cases).
 # Runtime budget: ~6 seconds on one core (case 7 sleeps 1.1s between its
 # five runs so the second-granularity UTC stamps differ).
@@ -74,7 +81,7 @@
 set -u
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SRC="$REPO_ROOT/apps/sealed-secrets/configmap-sealed-secrets-key-export.yaml"
+SRC="$REPO_ROOT/apps/sealed-secrets-key-backup/configmap-sealed-secrets-key-export.yaml"
 
 PASS=0
 FAIL=0
@@ -193,7 +200,7 @@ EXTRACTED="$WORK/sealed-secrets-key-export.sh"
 # matching the suite's staged-content discipline; untracked fresh-clone
 # fallback: the working-tree file.
 SRC_FILE="$SRC"
-if git -C "$REPO_ROOT" show ":apps/sealed-secrets/configmap-sealed-secrets-key-export.yaml" > "$WORK/configmap-index.yaml" 2>/dev/null && [ -s "$WORK/configmap-index.yaml" ]; then
+if git -C "$REPO_ROOT" show ":apps/sealed-secrets-key-backup/configmap-sealed-secrets-key-export.yaml" > "$WORK/configmap-index.yaml" 2>/dev/null && [ -s "$WORK/configmap-index.yaml" ]; then
     SRC_FILE="$WORK/configmap-index.yaml"
 fi
 
@@ -260,6 +267,8 @@ while [ "$i" -lt "$items" ]; do
     fi
     echo "    name: sealed-secrets-key$i"
     echo "    namespace: kube-system"
+    echo "    resourceVersion: \"1928$i\""
+    echo "    uid: 4f9d2b6e-1111-2222-3333-44445555666$i"
     echo "  type: kubernetes.io/tls"
     i=$((i + 1))
 done
@@ -627,6 +636,92 @@ a_grep "Backup OK:" "$LOG" "success summary"
 [ -e "$BDIR/.main.sha256.STRANDEDOLD" ] && a_fail "stale checksum temp survived the sweep"
 [ -e "$BDIR/.main.FRESHTEMP" ] || a_fail "fresh temp was reaped (sweep must only touch +60min files)"
 a_eq 1 "$(count_exports)" "published export count"
+end_case
+
+# --- Case 12: incomplete publications never consume retention ------------------------
+
+begin_case "orphan keys skip retention, aged orphan reaped, fresh orphan kept"
+BDIR="$WORK/c12"; mkdir -p "$BDIR"
+# Three complete seeded pairs, then two INCOMPLETE publications -- keys with
+# no checksum, the crash-between-renames shape. The aged one (fixed touch -t
+# date, far past the +60min grace) must be reaped; the fresh one must be
+# left alone (a concurrent run could own it). Neither may count toward
+# MAX_EXPORTS: with 3 pairs + new run at retention 3, exactly ONE pair (the
+# lexicographically oldest) goes -- if orphans consumed slots, two pairs
+# would go and the reviewer's A,B,C,D,E,F scenario would evict every
+# verifiable fallback.
+for stamp in 20260101T000000Z 20260201T000000Z 20260301T000000Z; do
+    echo "seed-$stamp" > "$BDIR/main-$stamp.key"
+    ( cd "$BDIR" && sha256sum "main-$stamp.key" > "main-$stamp.key.sha256" )
+done
+echo aged-orphan > "$BDIR/main-20260401T000000Z.key"
+touch -t 202001010000 "$BDIR/main-20260401T000000Z.key"
+echo fresh-orphan > "$BDIR/main-20260501T000000Z.key"
+CFG_MAX=3 CFG_ITEMS=2 CFG_RC=0 CFG_MISSING="" CFG_MARKER=""
+rc=0; invoke || rc=$?
+a_rc 0 "$rc" "orphan run stays green"
+a_grep "Backup OK:" "$LOG" "success summary"
+a_grep "Prune: removed 1 old complete pair" "$LOG" "one pair pruned (orphans excluded from the count)"
+a_grep "Orphan sweep: removed 1 incomplete publication" "$LOG" "aged-orphan reap notice"
+a_grep "retained=3" "$LOG" "retained counts complete pairs only"
+[ -e "$BDIR/main-20260101T000000Z.key" ] && a_fail "oldest complete pair not pruned"
+[ -e "$BDIR/main-20260101T000000Z.key.sha256" ] && a_fail "pruned pair's checksum sibling not removed"
+[ -f "$BDIR/main-20260201T000000Z.key" ] || a_fail "middle seeded pair wrongly pruned"
+[ -f "$BDIR/main-20260301T000000Z.key" ] || a_fail "newest seeded pair wrongly pruned"
+[ -e "$BDIR/main-20260401T000000Z.key" ] && a_fail "aged orphan key survived the orphan reap"
+[ -f "$BDIR/main-20260501T000000Z.key" ] || a_fail "fresh orphan reaped inside the grace window"
+verify_pairs
+end_case
+
+# --- Case 13: per-item metadata strip --------------------------------------------------
+
+begin_case "published export carries no resourceVersion/uid/creationTimestamp"
+BDIR="$WORK/c13"; mkdir -p "$BDIR"
+CFG_MAX=3 CFG_ITEMS=2 CFG_RC=0 CFG_MISSING="" CFG_MARKER=""
+rc=0; invoke || rc=$?
+a_rc 0 "$rc" "strip run stays green"
+keyfile="$BDIR/$(ls -1 "$BDIR" | grep 'main-.*\.key$')"
+# Fixture honesty first: if the stub ever stops emitting the metadata lines,
+# the absences below would pass vacuously.
+grep -q 'resourceVersion' "$STUBBIN/kubectl" || a_fail "kubectl stub fixture lost its resourceVersion line (test vacuous)"
+grep -q '    uid: ' "$STUBBIN/kubectl" || a_fail "kubectl stub fixture lost its uid line (test vacuous)"
+# The strip: server-set metadata must be gone from every item -- an apply on
+# a fresh cluster is a CREATE, and the API server rejects a create carrying
+# resourceVersion ("resourceVersion should not be set on objects to be
+# created").
+grep -q '^    creationTimestamp:' "$keyfile" && a_fail "creationTimestamp survived the strip"
+grep -q '^    resourceVersion:' "$keyfile" && a_fail "resourceVersion survived the strip"
+grep -q '^    uid:' "$keyfile" && a_fail "uid survived the strip"
+# ...and the payload itself must be intact: both items, with their data.
+a_eq 2 "$(grep -c '^- apiVersion: v1$' "$keyfile" || :)" "item count after the strip"
+grep -q '^    tls.key: ' "$keyfile" || a_fail "item data lost by the strip"
+grep -q '^    name: sealed-secrets-key0' "$keyfile" || a_fail "item name lost by the strip"
+verify_pairs
+end_case
+
+# --- Case 14: prune with a space in BACKUP_DIR --------------------------------------
+
+begin_case "BACKUP_DIR with a space prunes complete paths, not fragments"
+BDIR="$WORK/c14/backup share"; mkdir -p "$BDIR"
+# Three complete seeded pairs at retention 3: the new run makes four pairs,
+# forcing a real prune through a path containing a space. The pre-fix
+# for-in word-splitting would rm nonexistent path fragments (rm -f succeeds
+# silently) and report a green prune that never happened.
+for stamp in 20260101T000000Z 20260201T000000Z 20260301T000000Z; do
+    echo "seed-$stamp" > "$BDIR/main-$stamp.key"
+    ( cd "$BDIR" && sha256sum "main-$stamp.key" > "main-$stamp.key.sha256" )
+done
+CFG_MAX=3 CFG_ITEMS=2 CFG_RC=0 CFG_MISSING="" CFG_MARKER=""
+rc=0; invoke || rc=$?
+a_rc 0 "$rc" "spaced-path run stays green"
+a_grep "Prune: removed 1 old complete pair" "$LOG" "prune happened through the spaced path"
+[ -e "$BDIR/main-20260101T000000Z.key" ] && a_fail "oldest pair survived (path was split into fragments)"
+[ -e "$BDIR/main-20260101T000000Z.key.sha256" ] && a_fail "oldest checksum survived (path was split into fragments)"
+[ -f "$BDIR/main-20260201T000000Z.key" ] || a_fail "kept pair missing"
+[ -f "$BDIR/main-20260301T000000Z.key" ] || a_fail "kept pair missing"
+a_eq 3 "$(count_exports)" "export count after prune (2 seeds + new)"
+a_grep "retained=3" "$LOG" "summary retained count"
+verify_pairs
 end_case
 
 # --- Summary ------------------------------------------------------------------------

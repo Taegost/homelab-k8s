@@ -49,9 +49,9 @@ With the controller running, apply your backed-up key. This must happen **before
 # locally (do NOT commit these files). VERIFY the checksum BEFORE applying —
 # run it beside the key file. On mismatch the export is untrusted: do NOT
 # apply it; fall back to the next-most-recent retained export whose checksum
-# verifies.
-sha256sum -c main-<stamp>.key.sha256
-kubectl apply -f main-<stamp>.key
+# verifies. The && gate is load-bearing: pasted as two separate commands, the
+# apply would run even when the checksum FAILED.
+sha256sum -c main-<stamp>.key.sha256 && kubectl apply -f main-<stamp>.key
 ```
 
 Then force the controller to restart so it loads the restored key rather than any auto-generated one:

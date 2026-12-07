@@ -163,29 +163,31 @@ fi
 #     (cronjob-schedule-check, postgres-version-pin-check) is staged: any
 #     of those can change what the cases assert or how the checks behave,
 #     so all four harnesses re-run together as one suite. All four test
-#     exactly what is being committed: the two script harnesses (db-backup,
-#     sealed-secrets-key-export) each extract their script from the STAGED
-#     index copy of their ConfigMap (git show :path, with a working-tree
-#     fallback on a fresh clone), and the two
-#     check-script harnesses run against an INDEX SNAPSHOT — the four files
-#     they touch (both harnesses, both check scripts) are materialized from
-#     the index into a temp dir preserving the repo's relative layout, with
-#     a working-tree cp fallback only for files absent from the index
-#     (untracked), and the harnesses run from there: REPO_ROOT derives from
-#     $(dirname "$0")/.., so the snapshot resolves the check scripts inside
-#     the snapshot, never the real tree. Running those two from the working
-#     tree (the old behavior) diverged from the commit under partial staging
-#     (git add -p): a checker staged broken while its working-tree copy was
+#     exactly what is being committed: EVERY harness runs against an INDEX
+#     SNAPSHOT — the files they touch (all four harnesses, both check
+#     scripts, and both backup-script ConfigMaps) are materialized from
+#     the index into a temp dir preserving the repo's relative layout,
+#     with a working-tree cp fallback only for files absent from the
+#     index (untracked), and the harnesses run from there: REPO_ROOT
+#     derives from $(dirname "$0")/.., so each harness resolves its
+#     subject inside the snapshot, never the real tree — the script
+#     harnesses' `git show :path` preference fails outside a git repo and
+#     falls back to the snapshot's ConfigMap copy, which IS the staged
+#     content. Running harnesses from the working tree (the old behavior)
+#     diverged from the commit under partial staging (git add -p): a
+#     harness or ConfigMap staged broken while its working-tree copy was
 #     already fixed passed the suite and still shipped broken.
-if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^apps/sealed-secrets/configmap-sealed-secrets-key-export\.yaml$|^tests/|cronjob-schedule-check\.sh$|postgres-version-pin-check\.sh$'; then
+if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^apps/sealed-secrets-key-backup/configmap-sealed-secrets-key-export\.yaml$|^tests/|cronjob-schedule-check\.sh$|postgres-version-pin-check\.sh$'; then
   echo ""
   echo "[15/15] Repo test suite (db-backup / sealed-secrets-key-export / cronjob-schedule / postgres-version-pin)..."
-  bash "$REPO_ROOT/tests/test-db-backup.sh" || FAILED=1
-  bash "$REPO_ROOT/tests/test-sealed-secrets-key-export.sh" || FAILED=1
-  # Index snapshot for the two check-script harnesses (see rationale above).
+  # Index snapshot for ALL four harnesses (see rationale above).
   SNAP=$(mktemp -d "${TMPDIR:-/tmp}/homelab-precommit-tests.XXXXXX")
-  mkdir -p "$SNAP/tests" "$SNAP/.claude/skills/homelab-validate/scripts"
+  mkdir -p "$SNAP/tests" "$SNAP/apps/postgres" "$SNAP/apps/sealed-secrets-key-backup" "$SNAP/.claude/skills/homelab-validate/scripts"
   for f in \
+    tests/test-db-backup.sh \
+    tests/test-sealed-secrets-key-export.sh \
+    apps/postgres/configmap-db-backup-script.yaml \
+    apps/sealed-secrets-key-backup/configmap-sealed-secrets-key-export.yaml \
     tests/test-cronjob-schedule-check.sh \
     tests/test-postgres-version-pin-check.sh \
     .claude/skills/homelab-validate/scripts/cronjob-schedule-check.sh \
@@ -197,6 +199,8 @@ if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^
       cp "$REPO_ROOT/$f" "$SNAP/$f"
     fi
   done
+  bash "$SNAP/tests/test-db-backup.sh" || FAILED=1
+  bash "$SNAP/tests/test-sealed-secrets-key-export.sh" || FAILED=1
   bash "$SNAP/tests/test-cronjob-schedule-check.sh" || FAILED=1
   bash "$SNAP/tests/test-postgres-version-pin-check.sh" || FAILED=1
   rm -rf "$SNAP"

@@ -26,7 +26,7 @@ tags:
 
 ## Context
 
-The monthly SealedSecrets master-key export CronJob (`apps/sealed-secrets/`: PVC, narrow RBAC, script ConfigMap, CronJob) cleaned its in-flight plaintext key temps with a POSIX sh `trap on_exit EXIT` only — and shell traps do not fire when a pod is killed mid-run. Any killed run (`activeDeadlineSeconds: 3600` firing on a wedged SMB write, node reboot, OOM kill) stranded both hidden `mktemp` temps on the 0777-mode SMB backup share indefinitely, one of them containing the plaintext master-key export, and nothing else in the system ever removed them:
+The monthly SealedSecrets master-key export CronJob (`apps/sealed-secrets-key-backup/`: PVC, narrow RBAC, script ConfigMap, CronJob) cleaned its in-flight plaintext key temps with a POSIX sh `trap on_exit EXIT` only — and shell traps do not fire when a pod is killed mid-run. Any killed run (`activeDeadlineSeconds: 3600` firing on a wedged SMB write, node reboot, OOM kill) stranded both hidden `mktemp` temps on the 0777-mode SMB backup share indefinitely, one of them containing the plaintext master-key export, and nothing else in the system ever removed them:
 
 - **No error, no log line.** The failure mode is silent post-mortem share state, visible only by listing the backup share — hidden dotfiles `.main.XXXXXXXXXX` and `.main.sha256.XXXXXXXXXX` left by killed runs.
 - **Retention never reaps them, by construction.** The prune globs `main-*.key` (which cannot match a leading-dot name) and `ls -1` skips dotfiles anyway. Cleanup of hidden temps must always be explicit.
@@ -44,9 +44,9 @@ In any pod-run script that creates temp files, pair the EXIT trap with an idempo
 find "$BACKUP_DIR" -maxdepth 1 -type f -name '.main.*' -mmin +60 -exec rm -f {} + 2>/dev/null || :
 ```
 
-Placed after config guards and **before** the new `mktemp` pair, so a temp stranded by a previous killed run is removed at the start of the next run. Design points, each deliberate:
+Placed after config guards and **before** the new `mktemp` pair, so a temp stranded by a previous killed run is removed at the start of the next run — provided that run begins after the grace window: a retry ten minutes after the kill starts *inside* the grace and leaves the stranded temp for a later run. State that timing condition in operator docs, or an operator will assume the retry already cleaned the plaintext temp. Design points, each deliberate:
 
-- **The age threshold equals the job's maximum possible runtime** (`-mmin +60` = the CronJob's `activeDeadlineSeconds: 3600`). Anything older provably cannot belong to a live run — the seconds-long job cannot outlive its own deadline — so the sweep can never reap a concurrent live run's temp.
+- **The age threshold tracks the job's maximum runtime** (`-mmin +60` = the CronJob's `activeDeadlineSeconds: 3600`). Treat it as a heuristic, not a proof: a writer wedged in uninterruptible SMB I/O can outlive its own deadline — SIGKILL is not delivered until the syscall returns — so in the worst case a later invocation can still reap a live temp. This is why the pg_dump script's grace is 2× its deadline (`ORPHAN_GRACE_SECONDS` 7200 vs 3600); the practical guard is avoiding concurrent runs of a job this short.
 - **Best-effort by design:** `2>/dev/null || :` swallows errors, because housekeeping must never redden a backup run.
 - **Name-match both temp shapes** (`.main.XXXX` and `.main.sha256.XXXX`); `-maxdepth 1 -type f` keeps it to the share's top level. It also recovers the pre-trap window (a second-`mktemp`/`chmod` failure strands the first temp before the trap exists) on the next run.
 
