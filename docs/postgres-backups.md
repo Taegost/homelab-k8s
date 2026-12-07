@@ -42,10 +42,11 @@ All times are `America/New_York` (each CronJob sets `timeZone`, and the containe
 | plane | `plane` | `plane-db-backup` | 04:00 | `0 4 * * *` | `apps/plane/cronjob-plane-db-backup.yaml` | `plane-db-credentials` |
 | honcho | `honcho` | `honcho-db-backup` | 04:15 | `15 4 * * *` | `apps/honcho/cronjob-honcho-db-backup.yaml` | `honcho-db-credentials` |
 
-Two things are deliberate in this table:
+Three things are deliberate in this table:
 
 - **Nothing is scheduled 02:00–02:59 ET.** That hour does not exist on the America/New_York spring-forward night, and Kubernetes silently skips CronJobs scheduled inside it once a year — the job just never fires that night, with no error anywhere. Every schedule is deliberately outside that hour, so the fleet simply stretches 01:00–02:00 and 03:00–04:15 on the DST night.
 - **The librechat job is the one irregular name.** Its CronJob, PVC, secret, and Unraid folder all use `librechat-rag` (hyphenated) because `librechat_rag` is the database name, not the app name. Don't "fix" it — the manifest matches the deployed secret name in the `postgres` namespace.
+- **`librechat-rag-db-backup` fails EVERY night, on purpose.** The `librechat_rag` database is empty (0 rows — LibreChat's RAG feature unused), so its schema-only dump is ~5.8 KB, permanently under the 8192-byte `MIN_DUMP_BYTES` floor. Operator decision 2026-12-07: leave it red. The failure is retained deliberately as (1) a known-red canary for testing backup-failure monitoring/alerting (Issue 90), and (2) a standing reminder to decide whether LibreChat should be deprecated from the cluster at all. If you are debugging backups and this ONE job is red, that is expected — every other red job is a real failure. Revisit if LibreChat is deprecated (job and PVC go away with the app) or RAG starts holding data (dump grows past the floor and the job goes green on its own).
 
 ---
 
@@ -330,7 +331,7 @@ Each CronJob triggered by hand (`kubectl create job --from=cronjob/<name> -n pos
 
 **Result: 9/10 pass.** The failure is the script working as designed, not a defect — see finding below.
 
-**Finding — `librechat_rag` fails the size floor every night.** The database is *empty*: `langchain_pg_collection` and `langchain_pg_embedding` both hold 0 rows (LibreChat's RAG feature is not in use), so the dump is schema-only at **5,777 bytes**, permanently under the 8,192-byte default floor. Both the nightly run (2026-12-07 03:45 ET) and the manual trigger failed identically, and the folder has never held a dump. Open decision (operator): (a) set `MIN_DUMP_BYTES: "4096"` on the `librechat-rag-db-backup` CronJob so a schema-only dump is green, (b) accept nightly red until RAG is actually used, or (c) suspend the job until then. Until resolved, this job's red state is *expected* — do not mistake it for a regression.
+**Finding — `librechat_rag` fails the size floor every night.** The database is *empty*: `langchain_pg_collection` and `langchain_pg_embedding` both hold 0 rows (LibreChat's RAG feature is not in use), so the dump is schema-only at **5,777 bytes**, permanently under the 8,192-byte default floor. Both the nightly run (2026-12-07 03:45 ET) and the manual trigger failed identically, and the folder has never held a dump. **Resolved same day — leave it red deliberately**: the failure doubles as a known-red canary for testing backup-failure alerting (Issue 90) and as a reminder to decide whether LibreChat stays in the cluster. See the Schedule section above for the standing note.
 
 ### Step 2 — failure path, bad credentials
 
