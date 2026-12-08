@@ -134,7 +134,7 @@ Don't forget the re-arm: a suspended backup fires nothing, silently, every night
 
 ## Restore procedure
 
-Dumps are plain SQL — restoring is a pipe into a running MariaDB, not a `pg_restore`-style tool. Always restore into a **scratch instance** first, never against the live cluster; verify; only then decide what happens next.
+Dumps are plain SQL — restoring is a pipe into a running MariaDB, not a `pg_restore`-style tool. The dump never pipes directly into the running cluster: always restore into a **scratch instance** first, verify there, and only then load the verified data into the target.
 
 The scratch instance is a one-off `mariadb:12.2.2` pod: `emptyDir` for its data directory, the app's backup PVC mounted **read-only** (dumps are read straight off the share — no copy hop). The image's entrypoint initializes a fresh datadir on the `emptyDir` and starts `mariadbd`; it refuses to initialize without a root password, so give it a throwaway value. Because that throwaway password is committed in this document, root is locked down with `MARIADB_ROOT_HOST: localhost`: the image default (`%`) would create `root@'%'`, reachable cluster-wide by pod IP, while `localhost` keeps root on the pod's Unix socket — no TCP root login exists. The `kubectl exec` restore commands run through the socket, so they are unaffected. The pod is deleted at the end.
 
@@ -214,13 +214,32 @@ PRIMARY_POD=$(kubectl get mariadb mariadb -n mariadb -o jsonpath='{.status.curre
 kubectl exec -n mariadb "$PRIMARY_POD" -- mariadb -uroot -p"$ROOTPW" \
   -e 'SELECT COUNT(*) FROM `wordpress-dng`.`wp_posts`;'
 
+# Load the verified data into the target BEFORE any cleanup. ROOTPW and
+# PRIMARY_POD are the values resolved above; MYSQL_PWD carries the root
+# password into the client without -p quoting. The dump names exactly the
+# affected database — no --databases, which would emit CREATE DATABASE/USE
+# for a database that already exists (created empty by the Database CRD);
+# the default-DB argument on each side of the pipe scopes it. No
+# --single-transaction: the scratch instance is idle, nothing writes to it.
+kubectl exec -n mariadb mariadb-restore-test -- sh -c \
+  'mariadb-dump -uroot -p"$MYSQL_ROOT_PASSWORD" wordpress-dng' \
+  | kubectl exec -i -n mariadb "$PRIMARY_POD" \
+      -- env MYSQL_PWD="$ROOTPW" mariadb -uroot wordpress-dng
+
+# Verify on the LIVE primary before deleting anything — the scratch pod holds
+# the only VERIFIED copy until this passes.
+kubectl exec -n mariadb "$PRIMARY_POD" -- env MYSQL_PWD="$ROOTPW" \
+  mariadb -uroot -D wordpress-dng -e "SELECT COUNT(*) FROM wp_posts;"
+
 # Clean up — the scratch instance and its emptyDir disappear with the pod.
 kubectl delete pod -n mariadb mariadb-restore-test
 ```
 
-**Disaster recovery into a rebuilt cluster.** ArgoCD recreates the Backup CRs and backup PVCs; because the `smb-backups` subDir template derives the share path from namespace + PVC name, the recreated PVCs re-attach to the **same folders** on the Unraid share — the pre-incident dumps are exactly where the new cluster expects them. Then, per database: recreate the database via ArgoCD (the `Database`/`User`/`Grant` CRDs, per [mariadb-runbooks.md](mariadb-runbooks.md)), quiesce the application (scale its Deployments to 0) so nothing writes mid-restore, and restore the newest dump into a scratch instance via the procedure above — the operator's `Restore` CR / `bootstrapFrom` path is deliberately not used in this repo — then load the verified data into the recreated database from the scratch instance. See Step 6 — Restore the MariaDB databases in [disaster-recovery.md](disaster-recovery.md).
+**Disaster recovery into a rebuilt cluster.** ArgoCD recreates the Backup CRs and backup PVCs; because the `smb-backups` subDir template derives the share path from namespace + PVC name, the recreated PVCs re-attach to the **same folders** on the Unraid share — the pre-incident dumps are exactly where the new cluster expects them. Then, per database: recreate the database via ArgoCD (the `Database`/`User`/`Grant` CRDs, per [mariadb-runbooks.md](mariadb-runbooks.md)); suspend the application (its Application in ArgoCD, its Deployments scaled to 0, and its Backup CR set `suspend: true` — the schedules keep firing through the rebuild, and a dump of the emptied database would displace the newest pre-incident file); restore the newest **pre-incident** dump into a scratch instance via the procedure above (the operator's `Restore` CR / `bootstrapFrom` path is deliberately not used in this repo), then load the verified data into the recreated database from the scratch instance; then resume the Application (its sync restores committed replicas and re-arms the suspended backup in one action). See Step 6 — Restore the MariaDB databases in [disaster-recovery.md](disaster-recovery.md).
 
-> **NEVER run a Restore against the live cluster.** The `Restore` CR writes into the MariaDB instance it references — pointing it at the shared `mariadb` cluster overwrites the live databases with the dump's contents. Restores run in scratch instances — for drills, and as the staging point for seeding a rebuilt cluster's databases (DR) — never the running one.
+**Partial recovery (healthy cluster).** When only one database is damaged and the cluster itself is healthy, the same procedure loads the verified data into a **populated** target: suspend the application (its Application in ArgoCD — the same self-heal rule as DR — and its Deployments scaled to 0), restore the newest dump into a scratch instance per the worked procedure above, verify it, then run the load step from the worked procedure unchanged — `mariadb-dump` of exactly the affected database, piped into the live primary resolved dynamically (`kubectl get mariadb mariadb -n mariadb -o jsonpath='{.status.currentPrimary}'` — never hardcode the ordinal; gotcha 10 in [mariadb-nightly-logical-backup-pattern.md](solutions/conventions/mariadb-nightly-logical-backup-pattern.md)), then verify live with `-D <db>` before resuming the application. The scratch hop still matters here: the target still holds data, so a content-bad dump discovered mid-direct-pipe destroys remaining good rows; discovered on scratch, the same bad dump costs a pod delete.
+
+> **NEVER run a Restore against the live cluster.** The `Restore` CR writes into the MariaDB instance it references — pointing it at the shared `mariadb` cluster overwrites the live databases with the dump's contents. Restores run in scratch instances — for drills, and as the staging point for seeding a rebuilt cluster's databases (DR) — never the running one. The general rule, for a drill as for DR: the dump never pipes directly into the running cluster — it restores into a scratch instance, is verified there, and only the verified data is loaded into the target (empty in DR, populated in partial recovery).
 
 ---
 

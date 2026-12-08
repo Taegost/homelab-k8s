@@ -93,23 +93,25 @@ ArgoCD recreates the databases and roles declaratively, but their data comes fro
    - Only when a live source still exists may row counts be compared directly; expect drift for writes made after the dump was taken.
 4. Scale the application back up.
 
-ArgoCD self-heals scaled-down workloads on its next sync, so either suspend the Application in the ArgoCD UI for the duration of the restore, or accept the re-scale and set replicas back to 0 if ArgoCD syncs first.
+ArgoCD self-heals scaled-down workloads on its next sync, so suspending the Application in the ArgoCD UI is mandatory for the entire restore and verify — resume only once the restored database has been verified; a resync mid-restore scales the app back up into half-imported data, and scaling it back down races the next sync.
 
 ### Step 6 — Restore the MariaDB databases
 
 ArgoCD recreates the MariaDB databases, users, and grants declaratively (the `Database`/`User`/`Grant` CRDs), but their data comes from the nightly dumps on the per-app backup PVCs. In a rebuilt cluster those PVCs re-attach to the same folders on the Unraid `Backups` share, so the pre-incident dumps are exactly where the new cluster expects them. Restore all three MariaDB applications — `leantime`, `wordpress-taegost`, `wordpress-dng` — before the final verification below; MariaDB-backed applications may not report `Healthy` until their data is restored.
 
-**Restorations NEVER run against the live `mariadb` cluster.** Dumps are restored by piping them into a scratch MariaDB pod, per the restore procedure in [`docs/mariadb-backups.md`](mariadb-backups.md) — never via the operator's `Restore` CR or `bootstrapFrom`, and never as a direct pipe into the running cluster. Per app, in order:
+**The backup schedules keep firing through the rebuild.** They are reconciled into CronJobs on the kube scheduler, independent of ArgoCD — suspending Applications does not pause them. Suspend each app's Backup CR at Step 6 entry, before any restore work: once ArgoCD has recreated an app's database empty, that night's dump of the EMPTY database lands as the newest `backup.*.sql.gz` and displaces the newest pre-incident dump.
 
-1. Scale the app's Deployment(s) to 0 in the app's namespace (`kubectl scale deployment --all -n <app-namespace> --replicas=0`).
-2. Restore the newest `backup.*.sql.gz` from the app's `<app>-db-backups` PVC into a scratch instance, following the restore procedure in [`docs/mariadb-backups.md`](mariadb-backups.md), then load the verified data into the recreated (empty) database from the scratch instance.
+**A dump NEVER pipes directly into the live `mariadb` cluster.** Dumps are restored by piping them into a scratch MariaDB pod, per the restore procedure in [`docs/mariadb-backups.md`](mariadb-backups.md) — never via the operator's `Restore` CR or `bootstrapFrom`, and never as a direct pipe (gunzipping a dump straight into a live primary). The only data that ever reaches the running cluster is verified data loaded from the scratch instance. Per app, in order:
+
+1. Suspend the app's Application in ArgoCD (mandatory for the entire restore and verify — see the note below the list), scale the app's Deployment(s) to 0 in the app's namespace (`kubectl scale deployment --all -n <app-namespace> --replicas=0`), and patch its Backup CR suspended (`kubectl patch backup <app>-db -n mariadb --type merge -p '{"spec":{"schedule":{"suspend":true}}}'`). The patch sticks only because the Application is suspended — ArgoCD would otherwise self-heal it back to the committed `suspend: false`.
+2. Restore the newest **pre-incident** dump from the app's `<app>-db-backups` PVC into a scratch instance — not blindly the newest file, which after the rebuild can be a dump of the empty database (filename timestamps are UTC; ET is UTC-4 or UTC-5 by season when matching a timestamp to the incident date). If retention has already pruned the pre-incident dumps, the oldest survivor is the recovery floor. Then load the verified data into the recreated (empty) database, following the restore procedure in [`docs/mariadb-backups.md`](mariadb-backups.md) through its load-from-scratch step, which transfers the verified data into the recreated database before the scratch pod is deleted.
 3. Verify the restored database directly — in a cluster loss there may be no source left to compare against:
    - Expected tables present (`SHOW TABLES;`).
    - Plausible per-table row counts against a pre-incident baseline, if one was recorded.
-   - An app-level smoke test after scaling back up (step 4) — log in, load a record list.
-4. Scale the application back up.
+   - An app-level smoke test after resuming the Application (step 4) — log in, load a record list.
+4. Resume the suspended Application. Its next sync restores committed state: the Deployments come back up, and the Backup CR suspend patch reverts — the nightly backups re-arm. One action lifts both holds.
 
-As with the Postgres restore, ArgoCD self-heals scaled-down workloads on its next sync — suspend the Application for the duration or set replicas back to 0 if ArgoCD syncs first.
+**The Application suspension is mandatory for the entire restore and verify — resume only after the restored database has passed the database-level checks in step 3** (the app-level smoke test is the final check and runs after the resume, per step 4). As with the Postgres restore, ArgoCD self-heals scaled-down workloads on its next sync: a resync mid-import scales the app back up and lets it write into half-imported data, and scaling it back down races the next sync — it would also revert the Backup CR suspend patch, un-suspending the nightly dump into an empty database.
 
 ### Step 7 — Verify
 
