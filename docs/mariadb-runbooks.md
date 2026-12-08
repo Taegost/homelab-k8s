@@ -251,13 +251,9 @@ Verify the application is healthy and can read/write its database. Once confirme
 
 ---
 
-## Enabling backups (deferred)
+## Backups
 
-mariadb-operator supports scheduled backups via the `Backup` CRD with S3-compatible storage. When an S3-compatible endpoint is available:
-
-1. Create and seal credentials for the S3 endpoint
-2. Add a `Backup` CRD to `apps/mariadb/` referencing the endpoint and a schedule
-3. Document the restore procedure in `docs/disaster-recovery.md`
+Nightly logical backups exist: every MariaDB application database is dumped by the operator's native `Backup` CRD to per-app folders on the Unraid `Backups` share (gzip-compressed, 14-day retention), with a per-app verify CronJob failing red unless a fresh, intact dump landed. Schedules, retention, manual triggers, the restore procedure, and new-app steps are in [`docs/mariadb-backups.md`](mariadb-backups.md).
 
 ---
 

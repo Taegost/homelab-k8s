@@ -125,6 +125,16 @@ NFS-backed volumes (used for large media libraries) are not replicated by Kubern
 
 ---
 
+## MariaDB Recovery
+
+> Nightly logical backups now exist: every MariaDB application database is dumped by mariadb-operator's native `Backup` CRD to per-app folders on the Unraid `Backups` share (`Backups/mariadb/<app>-db-backups/`). Schedules, retention, and the restore procedure are in [`docs/mariadb-backups.md`](mariadb-backups.md). In a rebuilt cluster the recreated backup PVCs re-attach to the same share folders, and per-database data is seeded via the operator's `Restore`/`bootstrapFrom` path — **never run a `Restore` against the live cluster** (it writes into the referenced instance).
+>
+> **Accepted RPO: up to ~24 hours per database — assuming that night's run succeeded.** A restore loses everything written since the database's last successful nightly dump. If that night's dump attempts all failed, the newest dump can be up to ~48 hours old; until backup-failure alerting exists (tracked in Issue 90), failures surface only via Backup/Job status and the per-app verify CronJobs.
+>
+> **The NAS holds the only backup copies.** Until the offsite shipper exists, losing the Unraid NAS loses the backups along with the cluster — the nightly dumps are not protection against NAS loss.
+
+---
+
 ## Key Contacts and Locations
 
 | Item | Location |

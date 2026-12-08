@@ -85,6 +85,7 @@ Before implementing any change, read the relevant documentation first:
 - **New app deployment or Postgres migration** → `docs/postgres-runbooks.md`
 - **Postgres backup process (schedules, restore, adding backups)** → `docs/postgres-backups.md`
 - **New app deployment with MariaDB database** → `docs/mariadb-runbooks.md`
+- **MariaDB backup process (schedules, restore, adding backups)** → `docs/mariadb-backups.md`
 - **New app deployment with MongoDB database** → `docs/mongodb-runbooks.md`
 - **Secrets workflow** → `docs/sealed-secrets.md`
 - **SealedSecrets key backup process (schedule, export, retention, restore)** → `docs/sealed-secrets-key-backup.md`
@@ -330,6 +331,7 @@ homelab-k8s/
 │   ├── argocd-ha-migration.md       # Steps to enable ArgoCD HA
 │   ├── cluster-upgrades.md          # k3s upgrade runbook + version-coupled artifact pins
 │   ├── disaster-recovery.md         # Full cluster rebuild sequence
+│   ├── mariadb-backups.md           # Nightly MariaDB Backup CR dumps (schedule, restore, new-app steps)
 │   ├── mariadb-runbooks.md          # New app + migration workflows for MariaDB
 │   ├── migration-traefik-docker.md
 │   ├── mongodb-runbooks.md          # New app + migration workflows for MongoDB
@@ -694,7 +696,9 @@ Every app gets its own database and role. Roles are declared in
 ## Shared MariaDB (mariadb-operator)
 
 The shared MariaDB instance is managed by mariadb-operator. See
-`docs/mariadb-runbooks.md` for all operational procedures.
+`docs/mariadb-runbooks.md` for all operational procedures. Nightly logical
+backups run via the operator's Backup CRDs plus per-app verify CronJobs —
+see `docs/mariadb-backups.md` for schedules, restore, and new-app steps.
 
 | Detail | Value |
 |---|---|

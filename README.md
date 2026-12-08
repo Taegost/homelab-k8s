@@ -94,7 +94,9 @@ for the workflow for adding or migrating a database-backed application. Each dat
 up nightly to the Unraid `Backups` share — see [docs/postgres-backups.md](docs/postgres-backups.md)
 for the schedule, retention, and restore procedure.
 
-A shared [MariaDB](https://mariadb.org/) cluster (managed by [mariadb-operator](https://github.com/mariadb-operator/mariadb-operator)) is also available for apps that require MySQL-compatible storage. See [docs/mariadb-runbooks.md](docs/mariadb-runbooks.md) for the workflow.
+A shared [MariaDB](https://mariadb.org/) cluster (managed by [mariadb-operator](https://github.com/mariadb-operator/mariadb-operator)) is also available for apps that require MySQL-compatible storage. See [docs/mariadb-runbooks.md](docs/mariadb-runbooks.md) for the workflow. Each MariaDB database is backed
+up nightly to the Unraid `Backups` share — see [docs/mariadb-backups.md](docs/mariadb-backups.md)
+for the schedule, retention, and restore procedure.
 
 A shared [MongoDB](https://www.mongodb.com/) 8 cluster (managed by [Percona
 Operator for MongoDB](https://docs.percona.com/percona-operator-for-mongodb/))
@@ -133,6 +135,7 @@ homelab-k8s/
 │   ├── sealed-secrets.md         # How to create and rotate sealed secrets
 │   ├── postgres-backups.md       # Nightly pg_dump backups: schedule, retention, restore procedure
 │   ├── postgres-runbooks.md      # Day-two Postgres operations and migration workflow
+│   ├── mariadb-backups.md        # Nightly MariaDB Backup CR dumps: schedule, retention, restore procedure
 │   ├── disaster-recovery.md      # What to do if you rebuild the cluster|
 │   ├── storage.md                # Documentation about storage decisions
 │   └── troubleshooting.md        # Common troubleshooting scenarios and issues we've come across
