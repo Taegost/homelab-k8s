@@ -129,9 +129,9 @@ The hook runs these checks (scripts at `.claude/skills/homelab-validate/scripts/
 | Capabilities | `capability-check.sh` | Missing capabilities for images that drop ALL (reads from KB) |
 | Env injection | `env-check.sh` | Deployments missing `envFrom`/`env` blocks (WARN only) |
 | SMB iocharset | `smb-iocharset-check.sh` | SMB StorageClass/PV missing `iocharset=utf8` in mountOptions |
-| CronJob schedule | `cronjob-schedule-check.sh` | CronJob scheduled inside the 02:00–02:59 ET DST spring-forward dead hour — Kubernetes silently skips that fire once a year (hourly jobs and absent `timeZone` warn, non-blocking) |
+| CronJob / Backup schedule | `cronjob-schedule-check.sh` | CronJob or Backup CR scheduled inside the 02:00–02:59 ET DST spring-forward dead hour — Kubernetes silently skips that fire once a year (hourly jobs and absent `timeZone` warn, non-blocking). Backup CRs (which the operator reconciles into CronJobs) are read at the nested `spec.schedule.cron` + `spec.timeZone`; identical FAIL/WARN rules for both kinds, and a change to either kind re-validates the whole `apps/` CronJob/Backup fleet |
 | Postgres version pin | `postgres-version-pin-check.sh` | Backup CronJob image tag not exactly matching the CNPG cluster `imageName` (a pg_dump older than the server major breaks every nightly dump with no alerting) |
-| Repo test suite | `tests/test-db-backup.sh`, `tests/test-sealed-secrets-key-export.sh`, `tests/test-cronjob-schedule-check.sh`, `tests/test-postgres-version-pin-check.sh` (live in the repo `tests/` dir; all four re-run together as one suite) | Behavior regressions in the nightly pg_dump script (`MAX_BACKUPS`/`MIN_DUMP_BYTES` guard matrix, atomic publish — failures before publication leave no `*.dump` (a SIGKILL strands only the hidden temp), size floor, prune failure keeps tonight's published dump), the SealedSecrets key-export script (`MAX_EXPORTS` guard matrix, zero-match/403/self-certification failure paths publish nothing, atomic key-before-checksum publish ordering, prune matrix at retention 3, sha256sum failure reddens before publish — the empty-hash green-job bug class), the CronJob dead-hour check (hour-expansion matrix incl. wraparound ranges, FAIL/WARN severity boundaries, `US/Eastern` alias), or the version-pin check (exact lockstep, digest-pin rejection, pairwise mode without a cluster manifest) |
+| Repo test suite | `tests/test-db-backup.sh`, `tests/test-sealed-secrets-key-export.sh`, `tests/test-mariadb-backup-verify.sh`, `tests/test-cronjob-schedule-check.sh`, `tests/test-postgres-version-pin-check.sh` (live in the repo `tests/` dir; all five re-run together as one suite) | Behavior regressions in the nightly pg_dump script (`MAX_BACKUPS`/`MIN_DUMP_BYTES` guard matrix, atomic publish — failures before publication leave no `*.dump` (a SIGKILL strands only the hidden temp), size floor, prune failure keeps tonight's published dump), the SealedSecrets key-export script (`MAX_EXPORTS` guard matrix, zero-match/403/self-certification failure paths publish nothing, atomic key-before-checksum publish ordering, prune matrix at retention 3, sha256sum failure reddens before publish — the empty-hash green-job bug class), the MariaDB backup verify script (guard matrix: missing/truncated/undersized/stale dump detection, newest-file selection, leading-zero env rejection with the bare-0 floor-disabled default, read-only posture), the CronJob/Backup dead-hour check (hour-expansion matrix incl. wraparound ranges, FAIL/WARN severity boundaries, `US/Eastern` alias, Backup nested `spec.schedule.cron` shape), or the version-pin check (exact lockstep, digest-pin rejection, pairwise mode without a cluster manifest) |
 
 The same suite can be invoked manually: `/homelab-validate`
 
@@ -139,19 +139,21 @@ The IngressRoute, Longhorn fsGroup, NetworkPolicy, probe timeout, capability,
 env injection, Postgres version-pin, and repo test suite checks run
 conditionally — they only fire when `ingressroute`, `persistentvolumeclaim`,
 `networkpolicy`, `deployment`, the CNPG cluster / `cronjob-*-db-backup` files,
-or either backup script ConfigMap (`configmap-db-backup-script.yaml`,
-`configmap-sealed-secrets-key-export.yaml`) / any `tests/` harness / either
+or any backup script ConfigMap (`configmap-db-backup-script.yaml`,
+`configmap-sealed-secrets-key-export.yaml`,
+`configmap-mariadb-backup-verify-script.yaml`) / any `tests/` harness / either
 covered check script (`cronjob-schedule-check.sh`,
 `postgres-version-pin-check.sh`) are staged. Staging any of the test-suite
-triggers re-runs all four harnesses (`tests/test-*.sh`) together, not just
+triggers re-runs all five harnesses (`tests/test-*.sh`) together, not just
 the one whose trigger fired. The
 other seven checks (sync waves, YAML validity, plaintext
-secrets, secret templates, :latest tag guard, SMB iocharset, CronJob schedule)
-run on every commit that touches `.yaml` or `.yml` files. The SMB iocharset and CronJob
+secrets, secret templates, :latest tag guard, SMB iocharset, CronJob/Backup schedule)
+run on every commit that touches `.yaml` or `.yml` files. The SMB iocharset and CronJob/Backup
 schedule checks select their targets by staged (index) content
-(`smb.csi.k8s.io` / `kind: CronJob`), so file naming cannot bypass them; the
-CronJob schedule check then re-validates the entire `apps/` CronJob fleet,
-because the dead-hour rule is a fleet invariant. A "SKIP" for conditional
+(`smb.csi.k8s.io` / `kind: CronJob` or `kind: Backup`), so file naming cannot bypass
+them; the CronJob/Backup schedule check then re-validates the entire
+`apps/` CronJob and Backup fleet, because the dead-hour rule is a fleet
+invariant. A "SKIP" for conditional
 checks on unrelated commits is expected and not a failure.
 
 ### Sync wave reference

@@ -78,7 +78,7 @@ A WordPress plugin in `wp-content/mu-plugins/` that loads before regular plugins
 A container image that inherits from an upstream base image and adds application-specific layers (Python packages, system tools, config files). Used when the base image's install tree is immutable at runtime — packages must be baked in at build time. The deployment uses a mutable tag (e.g., `v2026`) with `imagePullPolicy: Always` so rebuilds are picked up automatically; immutable version tags are available for rollback.
 
 ### Dead Hour
-The 02:00–02:59 ET window lost to the DST spring-forward transition. Kubernetes silently skips any CronJob scheduled inside it once a year — no error, just a missing run. The pre-commit CronJob schedule check hard-fails hour-2 schedules with `timeZone: America/New_York`/`US/Eastern` and re-validates the whole `apps/` CronJob fleet on any CronJob change. New schedules pick an hour outside 02:00–02:59 ET and outside the 01:00–04:15 ET db-backup stagger window.
+The 02:00–02:59 ET window lost to the DST spring-forward transition. Kubernetes silently skips any CronJob scheduled inside it once a year — no error, just a missing run. The pre-commit CronJob schedule check hard-fails hour-2 schedules with `timeZone: America/New_York`/`US/Eastern` and re-validates the whole `apps/` CronJob and Backup fleet on any CronJob or Backup change — scheduled mariadb-operator Backup CRs reconcile into CronJobs (schedule at the nested `spec.schedule.cron`), so the dead-hour rule covers them identically. New schedules pick an hour outside 02:00–02:59 ET and outside the 01:00–04:15 ET db-backup stagger window.
 
 ## Backup Patterns
 
