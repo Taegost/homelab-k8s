@@ -26,8 +26,8 @@
 # filename-parsed date. Dump filenames are operator-chosen UTC
 # (backup.<RFC3339 UTC>.sql.gz) — browsing the share reads UTC, not ET.
 #
-# After the dump, the per-app verify CronJob (cronjob-<app>-backup-verify
-# .yaml, implementation unit U3) mounts this same PVC read-only and fails
+# After the dump, the per-app verify CronJob
+# (cronjob-<app>-backup-verify.yaml, implementation unit U3) mounts this same PVC read-only and fails
 # red unless a fresh, gzip-valid dump exists. Full process:
 # docs/mariadb-backups.md.
 #

@@ -192,16 +192,18 @@ kubectl exec -n mariadb mariadb-restore-test -- sh -c \
 # (expected tables present, plausible row counts, app-level smoke test after
 # scaling back up). Expect drift for writes made after the dump was taken.
 ROOTPW=$(kubectl get secret mariadb-root -n mariadb -o jsonpath='{.data.root-password}' | base64 -d)
-# mariadb-0 is the primary per docs/mariadb-runbooks.md — confirm with
-# `kubectl get mariadb mariadb -n mariadb` (PRIMARY POD column) in case of failover.
-kubectl exec -n mariadb mariadb-0 -- mariadb -uroot -p"$ROOTPW" \
+# Ask the cluster which pod is primary right now — it moves on failover, so
+# never hardcode the pod name. (Same value as the PRIMARY column of
+# `kubectl get mariadb mariadb -n mariadb`.)
+PRIMARY_POD=$(kubectl get mariadb mariadb -n mariadb -o jsonpath='{.status.currentPrimary}')
+kubectl exec -n mariadb "$PRIMARY_POD" -- mariadb -uroot -p"$ROOTPW" \
   -e 'SELECT COUNT(*) FROM `wordpress-dng`.`wp_posts`;'
 
 # Clean up — the scratch instance and its emptyDir disappear with the pod.
 kubectl delete pod -n mariadb mariadb-restore-test
 ```
 
-**Disaster recovery into a rebuilt cluster.** ArgoCD recreates the Backup CRs and backup PVCs; because the `smb-backups` subDir template derives the share path from namespace + PVC name, the recreated PVCs re-attach to the **same folders** on the Unraid share — the pre-incident dumps are exactly where the new cluster expects them. Then, per database: recreate the database via ArgoCD (the `Database`/`User`/`Grant` CRDs, per [mariadb-runbooks.md](mariadb-runbooks.md)), quiesce the application (scale its Deployments to 0) so nothing writes mid-restore, and seed the data through the operator's restore paths — the `Restore` CR, or `spec.bootstrapFrom` on the MariaDB CR to bootstrap a fresh instance straight from a backup. Field-level detail lives in the operator docs for the deployed version; validate shapes against the on-cluster CRD (see [Upgrading MariaDB](#upgrading-mariadb)). See the MariaDB step in [disaster-recovery.md](disaster-recovery.md).
+**Disaster recovery into a rebuilt cluster.** ArgoCD recreates the Backup CRs and backup PVCs; because the `smb-backups` subDir template derives the share path from namespace + PVC name, the recreated PVCs re-attach to the **same folders** on the Unraid share — the pre-incident dumps are exactly where the new cluster expects them. Then, per database: recreate the database via ArgoCD (the `Database`/`User`/`Grant` CRDs, per [mariadb-runbooks.md](mariadb-runbooks.md)), quiesce the application (scale its Deployments to 0) so nothing writes mid-restore, and seed the data through the operator's restore paths — the `Restore` CR, or `spec.bootstrapFrom` on the MariaDB CR to bootstrap a fresh instance straight from a backup. Field-level detail lives in the operator docs for the deployed version; validate shapes against the on-cluster CRD (see [Upgrading MariaDB](#upgrading-mariadb-version-lock-rule)). See the MariaDB step in [disaster-recovery.md](disaster-recovery.md).
 
 > **NEVER run a Restore against the live cluster.** The `Restore` CR writes into the MariaDB instance it references — pointing it at the shared `mariadb` cluster overwrites the live databases with the dump's contents. Restores target scratch instances (drills) or a rebuilt cluster's fresh instances (DR), never the running one.
 
