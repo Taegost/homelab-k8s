@@ -136,7 +136,7 @@ Don't forget the re-arm: a suspended backup fires nothing, silently, every night
 
 Dumps are plain SQL — restoring is a pipe into a running MariaDB, not a `pg_restore`-style tool. Always restore into a **scratch instance** first, never against the live cluster; verify; only then decide what happens next.
 
-The scratch instance is a one-off `mariadb:12.2.2` pod: `emptyDir` for its data directory, the app's backup PVC mounted **read-only** (dumps are read straight off the share — no copy hop). The image's entrypoint initializes a fresh datadir on the `emptyDir` and starts `mariadbd`; it refuses to initialize without a root password, so give it a throwaway value — nothing outside the pod can reach it, and the pod is deleted at the end.
+The scratch instance is a one-off `mariadb:12.2.2` pod: `emptyDir` for its data directory, the app's backup PVC mounted **read-only** (dumps are read straight off the share — no copy hop). The image's entrypoint initializes a fresh datadir on the `emptyDir` and starts `mariadbd`; it refuses to initialize without a root password, so give it a throwaway value. Because that throwaway password is committed in this document, root is locked down with `MARIADB_ROOT_HOST: localhost`: the image default (`%`) would create `root@'%'`, reachable cluster-wide by pod IP, while `localhost` keeps root on the pod's Unix socket — no TCP root login exists. The `kubectl exec` restore commands run through the socket, so they are unaffected. The pod is deleted at the end.
 
 Worked example — the latest `wordpress-dng` dump (WordPress is the highest-value, simplest-schema target):
 
@@ -157,6 +157,12 @@ spec:
         # refuses to initialize a fresh datadir without one.
         - name: MYSQL_ROOT_PASSWORD
           value: scratch-only
+        # Root host defaults to '%', creating root@'%' — reachable cluster-wide
+        # by pod IP, with no NetworkPolicy selecting this pod. 'localhost' keeps
+        # root on the Unix socket (no TCP root login); the kubectl exec restore
+        # commands below run through the socket and are unaffected.
+        - name: MARIADB_ROOT_HOST
+          value: localhost
       volumeMounts:
         - name: data
           mountPath: /var/lib/mysql
@@ -176,16 +182,23 @@ spec:
 kubectl apply -f scratch-pod.yaml
 kubectl wait -n mariadb --for=condition=Ready pod/mariadb-restore-test --timeout=180s
 
-# Restore: gunzip the newest dump and pipe it into the scratch server on localhost.
+# Restore the NEWEST dump. Resolve it first: the folder holds up to 14
+# retained dumps, so a bare backup.*.sql.gz wildcard fails outright ("ambiguous
+# redirect") instead of selecting anything. gzip -t validates the whole archive
+# BEFORE import — the pipe into mariadb cannot propagate a gunzip failure
+# through the client's exit status (busybox sh has no pipefail), so a corrupt
+# gzip trailer detected after usable SQL was emitted would still report success.
 kubectl exec -n mariadb mariadb-restore-test -- sh -c \
-  'gunzip < /backups/backup.*.sql.gz | mariadb -uroot -p"$MYSQL_ROOT_PASSWORD"'
+  'NEWEST=$(ls -1t /backups/backup.*.sql.gz | head -n 1) && gzip -t "$NEWEST" && gunzip -c "$NEWEST" | mariadb -uroot -p"$MYSQL_ROOT_PASSWORD"'
 
 # Sanity-check: table inventory plus a core-table row count (wp_posts is the
-# default WordPress prefix; adjust if the site uses a custom one).
+# default WordPress prefix; adjust if the site uses a custom one). Each exec is
+# a fresh client session with no database selected — pass -D or every query
+# dies with "No database selected".
 kubectl exec -n mariadb mariadb-restore-test -- sh -c \
-  'mariadb -uroot -p"$MYSQL_ROOT_PASSWORD" -e "SHOW TABLES;"'
+  'mariadb -uroot -p"$MYSQL_ROOT_PASSWORD" -D wordpress-dng -e "SHOW TABLES;"'
 kubectl exec -n mariadb mariadb-restore-test -- sh -c \
-  'mariadb -uroot -p"$MYSQL_ROOT_PASSWORD" -e "SELECT COUNT(*) FROM wp_posts;"'
+  'mariadb -uroot -p"$MYSQL_ROOT_PASSWORD" -D wordpress-dng -e "SELECT COUNT(*) FROM wp_posts;"'
 
 # Compare against the live source — restore DRILL only. In a real cluster loss
 # there is no source left to compare against; verify structurally instead
@@ -203,9 +216,9 @@ kubectl exec -n mariadb "$PRIMARY_POD" -- mariadb -uroot -p"$ROOTPW" \
 kubectl delete pod -n mariadb mariadb-restore-test
 ```
 
-**Disaster recovery into a rebuilt cluster.** ArgoCD recreates the Backup CRs and backup PVCs; because the `smb-backups` subDir template derives the share path from namespace + PVC name, the recreated PVCs re-attach to the **same folders** on the Unraid share — the pre-incident dumps are exactly where the new cluster expects them. Then, per database: recreate the database via ArgoCD (the `Database`/`User`/`Grant` CRDs, per [mariadb-runbooks.md](mariadb-runbooks.md)), quiesce the application (scale its Deployments to 0) so nothing writes mid-restore, and seed the data through the operator's restore paths — the `Restore` CR, or `spec.bootstrapFrom` on the MariaDB CR to bootstrap a fresh instance straight from a backup. Field-level detail lives in the operator docs for the deployed version; validate shapes against the on-cluster CRD (see [Upgrading MariaDB](#upgrading-mariadb-version-lock-rule)). See the MariaDB step in [disaster-recovery.md](disaster-recovery.md).
+**Disaster recovery into a rebuilt cluster.** ArgoCD recreates the Backup CRs and backup PVCs; because the `smb-backups` subDir template derives the share path from namespace + PVC name, the recreated PVCs re-attach to the **same folders** on the Unraid share — the pre-incident dumps are exactly where the new cluster expects them. Then, per database: recreate the database via ArgoCD (the `Database`/`User`/`Grant` CRDs, per [mariadb-runbooks.md](mariadb-runbooks.md)), quiesce the application (scale its Deployments to 0) so nothing writes mid-restore, and restore the newest dump into a scratch instance via the procedure above — the operator's `Restore` CR / `bootstrapFrom` path is deliberately not used in this repo — then load the verified data into the recreated database from the scratch instance. See Step 6 — Restore the MariaDB databases in [disaster-recovery.md](disaster-recovery.md).
 
-> **NEVER run a Restore against the live cluster.** The `Restore` CR writes into the MariaDB instance it references — pointing it at the shared `mariadb` cluster overwrites the live databases with the dump's contents. Restores target scratch instances (drills) or a rebuilt cluster's fresh instances (DR), never the running one.
+> **NEVER run a Restore against the live cluster.** The `Restore` CR writes into the MariaDB instance it references — pointing it at the shared `mariadb` cluster overwrites the live databases with the dump's contents. Restores run in scratch instances — for drills, and as the staging point for seeding a rebuilt cluster's databases (DR) — never the running one.
 
 ---
 

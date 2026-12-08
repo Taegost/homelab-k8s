@@ -95,7 +95,23 @@ ArgoCD recreates the databases and roles declaratively, but their data comes fro
 
 ArgoCD self-heals scaled-down workloads on its next sync, so either suspend the Application in the ArgoCD UI for the duration of the restore, or accept the re-scale and set replicas back to 0 if ArgoCD syncs first.
 
-### Step 6 — Verify
+### Step 6 — Restore the MariaDB databases
+
+ArgoCD recreates the MariaDB databases, users, and grants declaratively (the `Database`/`User`/`Grant` CRDs), but their data comes from the nightly dumps on the per-app backup PVCs. In a rebuilt cluster those PVCs re-attach to the same folders on the Unraid `Backups` share, so the pre-incident dumps are exactly where the new cluster expects them. Restore all three MariaDB applications — `leantime`, `wordpress-taegost`, `wordpress-dng` — before the final verification below; MariaDB-backed applications may not report `Healthy` until their data is restored.
+
+**Restorations NEVER run against the live `mariadb` cluster.** Dumps are restored by piping them into a scratch MariaDB pod, per the restore procedure in [`docs/mariadb-backups.md`](mariadb-backups.md) — never via the operator's `Restore` CR or `bootstrapFrom`, and never as a direct pipe into the running cluster. Per app, in order:
+
+1. Scale the app's Deployment(s) to 0 in the app's namespace (`kubectl scale deployment --all -n <app-namespace> --replicas=0`).
+2. Restore the newest `backup.*.sql.gz` from the app's `<app>-db-backups` PVC into a scratch instance, following the restore procedure in [`docs/mariadb-backups.md`](mariadb-backups.md), then load the verified data into the recreated (empty) database from the scratch instance.
+3. Verify the restored database directly — in a cluster loss there may be no source left to compare against:
+   - Expected tables present (`SHOW TABLES;`).
+   - Plausible per-table row counts against a pre-incident baseline, if one was recorded.
+   - An app-level smoke test after scaling back up (step 4) — log in, load a record list.
+4. Scale the application back up.
+
+As with the Postgres restore, ArgoCD self-heals scaled-down workloads on its next sync — suspend the Application for the duration or set replicas back to 0 if ArgoCD syncs first.
+
+### Step 7 — Verify
 
 Check that all applications reach `Synced` / `Healthy` status in the ArgoCD UI. If any application fails to sync due to a `SealedSecret` decryption error, the most likely cause is that the private key restore in Step 3 did not complete correctly. Re-check the controller logs:
 
@@ -127,7 +143,7 @@ NFS-backed volumes (used for large media libraries) are not replicated by Kubern
 
 ## MariaDB Recovery
 
-> Nightly logical backups now exist: every MariaDB application database is dumped by mariadb-operator's native `Backup` CRD to per-app folders on the Unraid `Backups` share (`Backups/mariadb/<app>-db-backups/`). Schedules, retention, and the restore procedure are in [`docs/mariadb-backups.md`](mariadb-backups.md). In a rebuilt cluster the recreated backup PVCs re-attach to the same share folders, and per-database data is seeded via the operator's `Restore`/`bootstrapFrom` path — **never run a `Restore` against the live cluster** (it writes into the referenced instance).
+> Nightly logical backups now exist: every MariaDB application database is dumped by mariadb-operator's native `Backup` CRD to per-app folders on the Unraid `Backups` share (`Backups/mariadb/<app>-db-backups/`). Schedules, retention, and the restore procedure are in [`docs/mariadb-backups.md`](mariadb-backups.md). In a rebuilt cluster the recreated backup PVCs re-attach to the same share folders, and per-database data is restored via the scratch-instance procedure in [`docs/mariadb-backups.md`](mariadb-backups.md) (Step 6 above) — **restorations never run against the live cluster** (a `Restore` CR writes into the instance it references, so that path is not used at all).
 >
 > **Accepted RPO: up to ~24 hours per database — assuming that night's run succeeded.** A restore loses everything written since the database's last successful nightly dump. If that night's dump attempts all failed, the newest dump can be up to ~48 hours old; until backup-failure alerting exists (tracked in Issue 90), failures surface only via Backup/Job status and the per-app verify CronJobs.
 >

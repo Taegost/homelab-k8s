@@ -247,7 +247,9 @@ Commit, push, and sync. ArgoCD picks up the new manifests automatically.
 
 ### Phase 3 — Smoke test
 
-Verify the application is healthy and can read/write its database. Once confirmed, the deployment is complete.
+Verify the application is healthy and can read/write its database.
+
+**The deployment is not complete until the backup trio is onboarded:** the `<app>-db-backups` PVC, the `<app>-db` Backup CR, and the `<app>-backup-verify` CronJob, added per the "Adding a new app" steps in [`docs/mariadb-backups.md`](mariadb-backups.md) — including a dump slot and verify slot outside 02:00–02:59 ET and clear of the already-taken slots. An app without them has no recovery path and no dead-man's-switch.
 
 ---
 
