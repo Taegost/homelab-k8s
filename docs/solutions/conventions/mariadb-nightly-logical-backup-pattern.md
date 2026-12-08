@@ -40,7 +40,7 @@ The pattern:
 
 ### The gotcha list
 
-Each of these was a decision with a failure mode behind it. When touching the backup fleet, respect all nine:
+Each of these was a decision with a failure mode behind it. When touching the backup fleet, respect all ten:
 
 1. **Portability-first: logical dumps, never `PhysicalBackup` (decision 2026-12-02).** `mariadb-dump` SQL restores across MariaDB versions and topologies; physical copies made by `mariadb-backup` are format- and version-bound — a physical backup taken on one server version restores only onto that exact version. That is the wrong trade for a homelab whose disaster-recovery model is "ArgoCD rebuilds the cluster, then data is piped back in": the rebuilt cluster may run a newer MariaDB, and the backups must still restore onto it. The `PhysicalBackup` CRD remains unused cluster-wide.
 
@@ -60,12 +60,23 @@ Each of these was a decision with a failure mode behind it. When touching the ba
 
 9. **Known failure class: `innodb_log_file_size` on the log-copy step.** Operator caveat from Issue 83 research: logical-path dump failures have been tied to `innodb_log_file_size`. If dumps fail, check that setting first before deeper debugging. Beyond it, the same default-deny NetworkPolicy contingency and plaintext trust boundary as the Postgres fleet apply: no default-deny in `mariadb` today (dump Jobs would need DNS + 3306, verify Jobs DNS only), and dumps are plaintext on the shared-credential Backups share — accepted on-NAS, client-side encryption mandatory for any future offsite shipper.
 
+10. **Restore drills resolve the live primary dynamically — never hardcode the pod.** The primary moves on failover; during Issue 83 verification the live primary was `mariadb-1`, so a drill that hardcoded `mariadb-0` was aimed at the **replica** and compared against stale data. Ask the cluster which pod is primary right now and exec through that:
+
+    ```bash
+    PRIMARY_POD=$(kubectl get mariadb mariadb -n mariadb -o jsonpath='{.status.currentPrimary}')
+    kubectl exec -n mariadb "$PRIMARY_POD" -- mariadb -uroot -p"$ROOTPW" \
+      -e 'SELECT COUNT(*) FROM `wordpress-dng`.`wp_posts`;'
+    ```
+
+    Found by the verification round (fixed alongside the restore-drill rewrite in `docs/mariadb-backups.md`); applies to every step in that doc that execs into the live cluster.
+
 ## Why This Matters
 
 - **The un-backed-up state was the norm here until 2026-12.** The runbook deferred backups to an S3 endpoint that was never going to exist — but the Backup CRD always supported PVC/volume storage. A deferral that reads as "blocked on infrastructure" when the capability already exists is worse than no deferral: nobody schedules the work.
 - **A green operator job proves nothing about the dump.** Without the verify layer, every failure class that matters — wedged chain, absent CR/operator, prune-everything, at-rest corruption — is invisible until restore time. A green verify job always means a fresh, structurally valid dump exists.
 - **The DST skip is invisible for a year.** A Backup scheduled in 02:00–02:59 ET works every night except one, when it simply doesn't fire. Nothing alerts; the gap is found at restore time.
 - **Portability is the whole DR model.** The homelab rebuilds from ArgoCD and pipes data back; version-bound physical backups would break that contract on the first server version bump.
+- **A drill pointed at the replica reports plausible garbage.** Row counts from a lagging replica look like data loss — or hide it — and send the operator debugging the wrong server mid-recovery. Resolving the primary through the cluster's status (gotcha 10), not a constant in the script, is what keeps a drill honest.
 
 ## When to Apply
 
@@ -74,6 +85,7 @@ Each of these was a decision with a failure mode behind it. When touching the ba
 - Planning a mariadb-operator upgrade or a MariaDB server image bump — all four version pins move together.
 - Designing the offsite backup shipper — client-side encryption is a hard requirement.
 - Debugging failed MariaDB dumps — check `innodb_log_file_size` first.
+- Running a restore drill or comparing restored data against the live cluster — resolve the primary via the MariaDB CR's status before exec'ing; never assume the pod ordinal.
 
 ## Examples
 

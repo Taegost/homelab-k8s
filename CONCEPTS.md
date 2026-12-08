@@ -85,13 +85,18 @@ The 02:00–02:59 ET window lost to the DST spring-forward transition. Kubernete
 ### Atomic Publish
 The practice of writing a backup artifact to a hidden same-directory temp file and promoting it to its final name with a single rename, so no consumer ever sees a partial file under the final name.
 
-When an artifact and its checksum publish together, the artifact renames first and the checksum second — a crash between renames leaves an artifact without a valid checksum (treated as untrusted, never applied) rather than a checksummed partial. Hidden dot-file temp names never match retention globs, so temps are invisible to pruning by design.
+When an artifact and its checksum publish together, the artifact renames first and the checksum second — a crash between renames leaves an artifact without a valid checksum (treated as untrusted, never applied) rather than a checksummed partial. Hidden dot-file temp names never match retention globs, so temps are invisible to pruning by design. Producers that cannot publish atomically at every stage (an operator's dump job writing straight into the final name) are not trusted by naming — the [Dead Man's Switch](#dead-mans-switch) reds the stranded partial instead.
 
 ### Orphan Sweep
 The startup-time cleanup that removes temp files stranded by a previous killed run, using an age threshold at or above the job's maximum possible runtime so a live concurrent run's temp is never reaped.
 *Avoid:* stale-temp sweep
 
 Best-effort by design — a failed sweep never fails the backup run. It is the only cleaner for hidden temps: an EXIT trap covers graceful exits only (kills run no trap), and retention globs skip dot-files. See also [Atomic Publish](#atomic-publish).
+
+### Dead Man's Switch
+A scheduled verification job that goes red when the expected backup artifact is missing, structurally invalid, or stale — the compensating control for failures that leave every producing job green, such as a wedged schedule chain, an absent or dead producer, mass pruning, or at-rest corruption.
+
+Read-only by doctrine: it never writes, prunes, or repairs, and mounts its target read-only so it physically cannot. A freshness window slightly longer than the production cadence tolerates one clean miss and reds on the second consecutive one. See also [Atomic Publish](#atomic-publish).
 
 ## Relationships
 
