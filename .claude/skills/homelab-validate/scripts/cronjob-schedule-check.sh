@@ -41,7 +41,8 @@
 #   Fires when a STAGED .yaml/.yml contains `kind: CronJob` or
 #   `kind: Backup` (bare or quoted, with any whitespace after the
 #   colon — see the prefilter below) — selection is by index content
-#   (`git show ":<path>"`), so file naming cannot bypass it. Once triggered, it scans the ENTIRE CronJob/Backup fleet in
+#   (`git show ":<path>"`), so file naming cannot bypass it. Once
+#   triggered, it scans the ENTIRE CronJob/Backup fleet in
 #   apps/ from the working tree (not just staged files — the dead-hour
 #   rule is a fleet invariant), plus the staged files themselves via the
 #   index.

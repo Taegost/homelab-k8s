@@ -180,8 +180,8 @@ data:
 
     # mtime vs now in epoch seconds (TZ-independent); TZ only renders the
     # human-readable mtime in the failure lines. GNU date's -d @<epoch> is
-    # fine here: the verify image is Debian (mariadb:12.2.2), GNU coreutils
-    # throughout. The 25h-default semantics are in the header comment: one
+    # fine here: the verify image is Ubuntu-based (mariadb:12.2.2), GNU
+    # coreutils throughout. The 25h-default semantics are in the header: one
     # clean missed dump stays green, the second consecutive miss goes red.
     NOW_S=$(date +%s)
     MTIME_S=$(stat -c '%Y' "$NEWEST")

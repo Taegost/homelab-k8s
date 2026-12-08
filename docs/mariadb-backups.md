@@ -183,11 +183,13 @@ kubectl apply -f scratch-pod.yaml
 kubectl wait -n mariadb --for=condition=Ready pod/mariadb-restore-test --timeout=180s
 
 # Restore the NEWEST dump. Resolve it first: the folder holds up to 14
-# retained dumps, so a bare backup.*.sql.gz wildcard fails outright ("ambiguous
-# redirect") instead of selecting anything. gzip -t validates the whole archive
-# BEFORE import — the pipe into mariadb cannot propagate a gunzip failure
-# through the client's exit status (busybox sh has no pipefail), so a corrupt
-# gzip trailer detected after usable SQL was emitted would still report success.
+# retained dumps, and a bare backup.*.sql.gz wildcard does NOT fail — the
+# glob expands and gunzip feeds ALL retained dumps into mariadb as one
+# interleaved import that still exits 0. gzip -t validates the whole
+# archive BEFORE import — the pipe cannot propagate a gunzip failure
+# through the mariadb client's exit status (the image's /bin/sh is dash,
+# which has no pipefail), so a corrupt gzip trailer detected after usable
+# SQL was emitted would still report success.
 kubectl exec -n mariadb mariadb-restore-test -- sh -c \
   'NEWEST=$(ls -1t /backups/backup.*.sql.gz | head -n 1) && gzip -t "$NEWEST" && gunzip -c "$NEWEST" | mariadb -uroot -p"$MYSQL_ROOT_PASSWORD"'
 
