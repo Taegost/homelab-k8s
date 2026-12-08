@@ -179,15 +179,29 @@ data:
     # --- Freshness --------------------------------------------------------------------
 
     # mtime vs now in epoch seconds (TZ-independent); TZ only renders the
-    # human-readable mtime in the failure line. GNU date's -d @<epoch> is
+    # human-readable mtime in the failure lines. GNU date's -d @<epoch> is
     # fine here: the verify image is Debian (mariadb:12.2.2), GNU coreutils
     # throughout. The 25h-default semantics are in the header comment: one
     # clean missed dump stays green, the second consecutive miss goes red.
-    # A future mtime (clock skew on the SMB share) yields a negative age,
-    # which never exceeds the window -- the safe side; no special case.
     NOW_S=$(date +%s)
     MTIME_S=$(stat -c '%Y' "$NEWEST")
     AGE_S=$((NOW_S - MTIME_S))
+
+    # Clock-skew guard (PR 95 review): a mtime more than 1h in the FUTURE is
+    # not a benign skew case. A far-future mtime keeps AGE_S negative
+    # FOREVER, so every later night's freshness test below passes without a
+    # new dump ever being written -- missed nights stay green indefinitely,
+    # which is exactly the silent-green failure class this dead-man's-switch
+    # exists to catch (KTD4). So it must fail loudly instead. Ordinary fresh
+    # timestamps stay green: a small negative age (a dump stamped seconds
+    # "ahead" of the verify pod's clock) is within the 1h allowance, which
+    # tolerates NTP skew between the NAS (stamping the mtime) and this pod.
+    if [ "$AGE_S" -lt -3600 ]; then
+        MTIME_HUMAN=$(date -d "@$MTIME_S" '+%Y-%m-%d %H:%M:%S %Z')
+        echo "ERROR: newest dump $NEWEST has a future mtime $MTIME_HUMAN -- clock skew $((-AGE_S / 3600))h ahead of now exceeds the 1h allowance; the freshness check would stay green forever." >&2
+        exit 1
+    fi
+
     if [ "$AGE_S" -gt "$((MAX_DUMP_AGE_HOURS * 3600))" ]; then
         MTIME_HUMAN=$(date -d "@$MTIME_S" '+%Y-%m-%d %H:%M:%S %Z')
         echo "ERROR: newest dump $NEWEST is stale -- age $((AGE_S / 3600))h (mtime $MTIME_HUMAN) exceeds MAX_DUMP_AGE_HOURS ($MAX_DUMP_AGE_HOURS)." >&2

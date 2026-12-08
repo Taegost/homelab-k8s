@@ -54,8 +54,8 @@
 #
 # Usage: ./tests/test-cronjob-schedule-check.sh   (the pre-commit hook
 #        invokes it as `bash tests/test-cronjob-schedule-check.sh`)
-# Runtime budget: ~6 seconds on one core (26 fixture repos: 15 one-off
-# mkfixture calls + 6 mkbackup calls + 2 unparseable-loop + 3
+# Runtime budget: ~7 seconds on one core (28 fixture repos: 16 one-off
+# mkfixture calls + 7 mkbackup calls + 2 unparseable-loop + 3
 # out-of-range-loop iterations).
 
 set -u
@@ -181,6 +181,11 @@ mkfixture() {
 # (apiVersion k8s.mariadb.com/v1alpha1). Note the file is deliberately
 # NOT named like a CronJob manifest: selection is by staged content, and
 # the assert helpers prove the check names whatever file it flagged.
+#   $4 = full `kind:` line override (optional; default "kind: Backup") --
+#        lets a case stage YAML spelling variants of the kind line, e.g.
+#        `kind:  Backup` with two spaces after the colon (valid YAML,
+#        same mapping), that both content filters must still catch
+#        (PR 95 review, finding 1).
 mkbackup() {
     FIXN=$((FIXN + 1))
     FIX="$WORK/fx$FIXN"
@@ -189,7 +194,7 @@ mkbackup() {
     git -C "$FIX" init -q 2>/dev/null || die "git init failed in $FIX"
     {
         echo "apiVersion: k8s.mariadb.com/v1alpha1"
-        echo "kind: Backup"
+        echo "${4:-kind: Backup}"
         echo "metadata:"
         echo "  name: $3"
         echo "spec:"
@@ -553,6 +558,63 @@ run_check
 a_rc 0 "$CHECK_RC" "unrelated staged YAML is non-blocking"
 a_grep "PASS: no CronJob/Backup manifests in this change" "$LOG" "early-exit PASS"
 a_not_grep "FAIL" "$LOG" "untracked apps/ Backup not fleet-scanned"
+end_case
+
+# --- Case 20: extra whitespace after `kind:` caught (PR 95 finding 1) -------------
+
+# YAML allows ANY amount of whitespace after a mapping colon: `kind:  Backup`
+# with two spaces is valid and semantically identical to one space. Both
+# selector regexes (staged prefilter and fleet scan) used to match exactly ONE
+# literal space, so a two-space manifest bypassed the prefilter AND the fleet
+# scan -- the check printed its no-manifests PASS without validating anything
+# (PR 95 review, finding 1). Two fixture directions, mirroring cases 13/14:
+# (a) a staged two-space Backup exercises the STAGED prefilter regex; (b) an
+# untracked apps/ two-space Backup beside a clean staged CronJob exercises the
+# FLEET-scan regex -- each regex is proven independently, so a future fix to
+# one line cannot hide a regression in the other.
+begin_case "two-space kind (kind:  Backup) caught by BOTH filters (staged + fleet)"
+mkbackup "0 2 * * *" "America/New_York" "backup-two-space-kind" 'kind:  Backup'
+run_check
+assert_fail_case "02:xx America/New_York"
+a_grep "Backup/backup-two-space-kind" "$LOG" "Backup kind named in message"
+
+FIXN=$((FIXN + 1))
+FIX="$WORK/fx$FIXN"
+FIXFILE=cronjob-clean-trigger.yaml
+mkdir -p "$FIX/apps/bad" || die "cannot create fixture dir $FIX"
+git -C "$FIX" init -q 2>/dev/null || die "git init failed in $FIX"
+{
+    echo "apiVersion: batch/v1"
+    echo "kind: CronJob"
+    echo "metadata:"
+    echo "  name: fleet-clean-trigger"
+    echo "spec:"
+    echo "  schedule: \"0 3 * * *\""
+    echo "  timeZone: \"America/New_York\""
+    echo "  jobTemplate:"
+    echo "    spec:"
+    echo "      template:"
+    echo "        spec:"
+    echo "          containers:"
+    echo "            - name: backup"
+    echo "              image: postgres:18.3"
+} > "$FIX/$FIXFILE"
+{
+    echo "apiVersion: k8s.mariadb.com/v1alpha1"
+    echo "kind:  Backup"
+    echo "metadata:"
+    echo "  name: fleet-two-space-dead-hour"
+    echo "spec:"
+    echo "  schedule:"
+    echo "    cron: \"0 2 * * *\""
+    echo "  timeZone: \"America/New_York\""
+} > "$FIX/apps/bad/backup-bad.yaml"
+git -C "$FIX" add "$FIXFILE"
+run_check
+a_rc 1 "$CHECK_RC" "fleet-scan branch (two-space kind)"
+a_grep "FAIL" "$LOG" "fleet-scan branch (two-space kind)"
+a_grep "apps/bad/backup-bad.yaml" "$LOG" "fixture fleet file named"
+a_grep "fleet-two-space-dead-hour" "$LOG" "fixture Backup name named"
 end_case
 
 # --- Summary ------------------------------------------------------------------

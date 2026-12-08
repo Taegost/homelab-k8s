@@ -39,9 +39,9 @@
 #
 # INPUT HANDLING (mirrors smb-iocharset-check.sh):
 #   Fires when a STAGED .yaml/.yml contains `kind: CronJob` or
-#   `kind: Backup` (bare or quoted — see the prefilter below) — selection
-#   is by index content (`git show ":<path>"`), so file naming cannot
-#   bypass it. Once triggered, it scans the ENTIRE CronJob/Backup fleet in
+#   `kind: Backup` (bare or quoted, with any whitespace after the
+#   colon — see the prefilter below) — selection is by index content
+#   (`git show ":<path>"`), so file naming cannot bypass it. Once triggered, it scans the ENTIRE CronJob/Backup fleet in
 #   apps/ from the working tree (not just staged files — the dead-hour
 #   rule is a fleet invariant), plus the staged files themselves via the
 #   index.
@@ -214,13 +214,17 @@ sys.exit(0)
 PYEOF
 
 # Prefilter: any staged YAML mentioning `kind: CronJob` or `kind: Backup`
-# — bare or quoted. YAML allows `kind: "CronJob"` (or single-quoted);
-# grepping only the bare literal let a quoted manifest skip the check
-# entirely, and the fleet scan below is no backstop for that (it grepped
-# the same bare literal). Both filters therefore match both forms, for
-# both kinds. Reads INDEX content via `git show ":<path>"`, so selection
-# cannot be bypassed by filename or affected by unstaged working-tree
-# edits.
+# — bare or quoted, with ANY amount of whitespace after the colon. YAML
+# allows `kind: "CronJob"` (or single-quoted), and `kind:  Backup` with
+# two spaces is the same mapping as one space (PR 95 review: the
+# single-space literal let the two-space form bypass BOTH filters — the
+# check printed its no-manifests PASS without validating anything).
+# Grepping only the bare literal had already let a quoted manifest skip
+# the check entirely, and the fleet scan below is no backstop for that
+# (it grepped the same literal). Both filters therefore match all of
+# these forms, for both kinds. Reads INDEX content via
+# `git show ":<path>"`, so selection cannot be bypassed by filename or
+# affected by unstaged working-tree edits.
 #
 # Paths are NUL-delimited (`-z` + `grep -z`) and held in a bash array, for
 # the same non-ASCII-filename reason smb-iocharset-check.sh documents.
@@ -231,7 +235,7 @@ while IFS= read -r -d '' f; do
   # pipeline failure and the matched file is dropped. Over-matching is
   # harmless: this only decides whether to run the python checker, which
   # prints "no CronJob/Backup resources" for a file without any.
-  if git show ":$f" 2>/dev/null | grep -E $'kind: ["\']?(CronJob|Backup)["\']?' >/dev/null; then
+  if git show ":$f" 2>/dev/null | grep -E $'kind:[[:space:]]*["\']?(CronJob|Backup)["\']?' >/dev/null; then
     files+=("$f")
   fi
 done < <(git diff --cached --name-only -z --diff-filter=ACMR | grep -zE '\.(yaml|yml)$' || true)
@@ -242,11 +246,11 @@ if [ ${#files[@]} -eq 0 ]; then
 fi
 
 # Fleet scan candidates: every apps/ file whose working-tree content
-# contains `kind: CronJob` or `kind: Backup`, bare or quoted — same reason
-# as the staged prefilter: a quoted manifest must not escape the fleet
-# invariant either, and Backup CRs reconcile into CronJobs (see header) so
-# they sit under the identical invariant. (Array keeps the historical
-# `crons` name.)
+# contains `kind: CronJob` or `kind: Backup`, bare or quoted, with any
+# whitespace after the colon — same reason as the staged prefilter: a
+# quoted or extra-spaced manifest must not escape the fleet invariant
+# either, and Backup CRs reconcile into CronJobs (see header) so they sit
+# under the identical invariant. (Array keeps the historical `crons` name.)
 # -I skips binary; -Z keeps NUL-delimited paths.
 # grep prints absolute paths here; normalized to repo-relative so display
 # and the dedup key match the staged prefilter list.
@@ -254,7 +258,7 @@ fi
 crons=()
 while IFS= read -r -d '' f; do
   crons+=("${f#"$REPO_ROOT"/}")
-done < <(grep -rIlZ --include='*.yaml' --include='*.yml' -E $'kind: ["\']?(CronJob|Backup)["\']?' "$REPO_ROOT/apps" 2>/dev/null || true)
+done < <(grep -rIlZ --include='*.yaml' --include='*.yml' -E $'kind:[[:space:]]*["\']?(CronJob|Backup)["\']?' "$REPO_ROOT/apps" 2>/dev/null || true)
 
 failures=0
 

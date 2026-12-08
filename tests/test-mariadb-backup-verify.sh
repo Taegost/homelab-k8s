@@ -46,7 +46,7 @@
 # Usage: ./tests/test-mariadb-backup-verify.sh   (the pre-commit hook
 #        invokes it as `bash tests/test-mariadb-backup-verify.sh`; the
 #        script is POSIX and runs the same under both)
-# Case total: 9 (one begin_case per PASS line -- keep this in step when
+# Case total: 10 (one begin_case per PASS line -- keep this in step when
 # adding or removing cases).
 # Runtime budget: well under 10 seconds on one core.
 
@@ -279,14 +279,56 @@ EXPECT_MT=$(TZ=America/New_York date -d "@$MT" '+%Y-%m-%d %H:%M:%S %Z')
 a_grep "$EXPECT_MT" "$LOG" "message renders mtime in America/New_York"
 end_case
 
+# --- Case 6b: future mtime (clock-skew guard, PR 95 finding 3) ---------------------------
+
+# A far-future mtime used to be dismissed as "the safe side" (a negative age
+# never exceeds the window), but it is the opposite: AGE_S stays negative
+# FOREVER, so every later night's freshness test passes without a new dump
+# ever being written -- missed nights stay green indefinitely, the exact
+# silent-green failure class this dead-man's-switch exists to catch (KTD4).
+# Beyond the 1h NTP-skew allowance the script must fail naming the file, the
+# mtime, and the skew; within the allowance it must stay green.
+begin_case "future mtime: 2h ahead fails naming the skew; 30min ahead stays green"
+# Far side: a valid gzip whose mtime is 2h in the future -- past the 1h
+# allowance, so freshness-skew failure, not integrity or staleness.
+BDIR="$WORK/c6b-far"; mkdir -p "$BDIR"
+make_dump "$BDIR/backup.2026-12-08T03:05:00Z.sql.gz"
+touch -d '2 hours' "$BDIR/backup.2026-12-08T03:05:00Z.sql.gz"
+CFG_MIN=0 CFG_MAXAGE=25
+rc=0; invoke || rc=$?
+a_rc 1 "$rc" "future mtime 2h ahead"
+a_grep "future mtime" "$LOG" "clock-skew message"
+a_grep "clock skew" "$LOG" "message names the skew"
+a_grep "backup.2026-12-08T03:05:00Z.sql.gz" "$LOG" "message names the file"
+a_no_grep "Verify OK" "$LOG" "no green line"
+a_no_grep "is stale" "$LOG" "not misreported as stale"
+# Near side: mtime 30min in the future -- ordinary NTP-skew territory, which
+# must stay green exactly like a just-written dump.
+BDIR="$WORK/c6b-near"; mkdir -p "$BDIR"
+make_dump "$BDIR/backup.2026-12-08T01:35:00Z.sql.gz"
+touch -d '30 minutes' "$BDIR/backup.2026-12-08T01:35:00Z.sql.gz"
+CFG_MIN=0 CFG_MAXAGE=25
+rc=0; invoke || rc=$?
+a_rc 0 "$rc" "future mtime 30min ahead (within the allowance)"
+a_grep "Verify OK:" "$LOG" "success summary"
+a_no_grep "ERROR" "$LOG" "no error within the allowance"
+end_case
+
 # --- Case 7: newest-file selection ------------------------------------------------------
 
 begin_case "newest-file selection: corrupt newest fails, older valid dumps ignored"
 BDIR="$WORK/c7"; mkdir -p "$BDIR"
-# The corrupt file is named LEXICALLY EARLIER (12-01) but has the NEWEST
-# mtime; the valid file is named lexically LATER (12-06) but 2 days old.
-# Name-order selection (ascending or descending) would judge the valid
-# file and go green; only mtime selection (ls -t) judges the corrupt file.
+# The corrupt file (12-01) has the NEWEST mtime (written last, moments ago).
+# Its name is bracketed on BOTH sides by valid dumps: 11-28 sorts lexically
+# BEFORE it, 12-06 AFTER it -- so name-order selection in either direction
+# judges a VALID file (ascending picks the 1h-old 11-28 and goes fully
+# green; descending picks 12-06), failing this case's rc=1 and needle
+# assertions. Only mtime selection (ls -t) judges the corrupt file. The
+# 11-28 fixture is the PR 95 finding 11 fix: with valid dumps only on the
+# lexical LATER side, an ascending-name verifier (a lost `-t`) still picked
+# the corrupt 12-01 file and the regression passed invisibly.
+make_dump "$BDIR/backup.2026-11-28T06:05:00Z.sql.gz"
+touch -d '1 hour ago' "$BDIR/backup.2026-11-28T06:05:00Z.sql.gz"
 make_dump "$BDIR/backup.2026-12-06T01:05:00Z.sql.gz"
 touch -d '2 days ago' "$BDIR/backup.2026-12-06T01:05:00Z.sql.gz"
 make_dump "$WORK/full7.gz"
