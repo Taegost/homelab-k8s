@@ -389,7 +389,24 @@ Each app's backup is **three manifest files copied from an existing app plus two
 
 ## Verification record
 
-> Placeholder. The dated verification record is appended to this section **after merge**, once the operational verification pass has run against the deployed cluster: manual one-shot triggers of all 3 backups confirmed on the share (independently of job logs), the visible-failure proof (Backup CR referencing a nonexistent MariaDB — the Backup CRD has no per-app credential ref to get wrong), the verify-floor proof (`MIN_DUMP_BYTES` set above the real dump size → red job) and the empty-folder proof, and one documented test restore into a scratch instance with a row-count check. Acceptance for [Issue 83](https://github.com/Taegost/homelab-k8s/issues/83).
+**2026-12-09 — operational verification pass (Issue 83 acceptance).** Executed ~15:05–15:15 ET, immediately after the cert-wedge recovery completed (cluster Ready, all Backup CRs `Scheduled`, CronJobs generated ~14:35 ET). All fixtures were ephemeral `kubectl apply` test resources (`u6-*`), deleted after the pass; nothing test-made persists in git or the cluster.
+
+1. **One-shot dumps land on the share (R1).** Three ephemeral Backup CRs (no `schedule`) — `u6-test-leantime`, `u6-test-wordpress-dng`, `u6-test-wordpress-taegost` — each completed `1/1` in ~10 s. Share listing from a one-off pod mounting all three PVCs read-only:
+   - `leantime-db-backups/backup.2026-12-09T20:05:26Z.sql.gz` — 16,969 B
+   - `wordpress-dng-db-backups/backup.2026-12-09T20:05:25Z.sql.gz` — 464,240 B
+   - `wordpress-taegost-db-backups/backup.2026-12-09T20:05:25Z.sql.gz` — 1,625,778 B
+
+   These three dumps remain on the share (valid data; the operator's 14-day retention prunes them in due course).
+2. **Visible-failure proof (R8 / AE3).** Ephemeral Backup CR `u6-test-bad-ref` with `mariaDbRef.name: nonexistent-mariadb` → Backup CR reports `Complete=False (Failed)` with message **"MariaDB not found"**. Deviation from the plan's prediction: no Job is ever created — the operator fails at reconcile time, one level earlier than "Job fails". The failure is visible on the Backup CR's status either way.
+3. **Verify-floor proof (R8 / AE4).** Verify-script Job with `MIN_DUMP_BYTES=999999999` against leantime's real 16,969 B dump → exit non-zero: `ERROR: newest dump ... is 16969 bytes -- below the MIN_DUMP_BYTES floor (999999999).`
+4. **Empty-folder proof (R8 / AE4).** Verify-script Job against a fresh `smb-backups` PVC (empty folder) → exit non-zero: `ERROR: no backup.*.sql.gz exists in /backups -- nothing dumped (absent Backup CR, down operator, wedged chain, or pruned folder); no dump-side job could have gone red for this.`
+5. **Verify jobs green against real dumps (R8 / AE1 verify half).** `kubectl create job --from=cronjob/<app>-backup-verify` for all three apps → each `Complete 1/1` in ~4 s with `Verify OK: dir=/backups file=... size=...B age=0h`.
+6. **Test restore, row-count parity (R8 / AE5).** Newest `wordpress-dng` dump gunzip-piped into a scratch `mariadb:12.2.2` server (one-off pod, emptyDir datadir, backup PVC mounted read-only, `--skip-networking`): `wp_posts=46`, `wp_postmeta=262`, `wp_options=380`, `tables=18` — **exact match** against the live primary. Scratch pod deleted afterward.
+
+   Re-run note (cost an hour if rediscovered): `docker-entrypoint.sh mariadbd &` runs an init dance that starts a **temporary** server on the same socket and then stops it — a naive socket-wait matches the temp server and the restore pipe dies with `ERROR 2026 (HY000): TLS/SSL error: unexpected eof while reading`. Sleep past the init (~45 s) before trusting the socket; the restore procedure above in this doc already sequences this correctly.
+7. **Residue.** `smb-backups` has `reclaimPolicy: Retain` — the deleted `u6-empty-test` PVC leaves its (empty) subfolder on the Unraid share. Harmless; remove by hand on the NAS if it bothers you.
+
+Acceptance for [Issue 83](https://github.com/Taegost/homelab-k8s/issues/83) — all criteria met. First scheduled nightly run fired 01:05–01:55 ET the following night as the end-to-end confirmation.
 
 ---
 
