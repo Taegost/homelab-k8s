@@ -32,6 +32,19 @@ spec:
   # increasing to 3 for an additional read replica.
   replicas: 2
 
+  # TEMPORARY RECOVERY GUARD (Phase 0 of the cert-wedge recovery — see
+  # docs/plans/2026-12-09-001-fix-mariadb-cert-wedge-recovery-plan.md).
+  # The default (ReplicasFirstPrimaryLast) rolling-update flow wants to
+  # switchover to the replica before updating the primary. Our replica
+  # (mariadb-0) is 7 months stale (dead replication since the May 2026
+  # switchover), so a switchover would promote stale data. "Never" disables
+  # the operator-driven update path entirely until the replica is reseeded
+  # and clean. REVERT to ReplicasFirstPrimaryLast in Phase 3 (PR C).
+  # Side effect while "Never" is set: MariaDB CR stays Ready=False —
+  # expected, do not chase it.
+  updateStrategy:
+    type: Never
+
   rootPasswordSecretKeyRef:
     # Secret lives in the mariadb namespace — see sealedsecret-mariadb-root.yaml
     name: mariadb-root
@@ -57,8 +70,11 @@ spec:
     gtidStrictMode: true
     primary:
       podIndex: 0
-      # Automatically promote the replica if the primary is unreachable.
-      autoFailover: true
+      # TEMPORARY RECOVERY GUARD (Phase 0 — same plan doc as updateStrategy
+      # above). autoFailover is disabled while the replica is stale: a
+      # failover during the primary's cert-fix restart would promote
+      # 7-month-old data. REVERT to true in Phase 3 (PR C).
+      autoFailover: false
       autoFailoverDelay: 0s
     replica:
       replPasswordSecretKeyRef:

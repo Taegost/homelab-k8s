@@ -4,6 +4,104 @@ Cluster-level diagnostics and known gotchas. Add a section here whenever you res
 
 ---
 
+## MariaDB operator
+
+### TL;DR — what has actually gone wrong in this cluster
+
+| Incident | Looked like | Actually was | Fix |
+|----------|-------------|--------------|-----|
+| MariaDB stuck `Ready=False(Updating)` (2026-11-29) | Operator hung / needs restart | Primary pod serving a server cert that expired mid-rolling-update; operator's TLS verification rejects it, update can never finish | Restart primary pod to load the renewed cert. Full runbook: `docs/plans/2026-12-09-001-fix-mariadb-cert-wedge-recovery-plan.md` |
+| "Replica" mariadb-0 not replicating | Nov 29 update broke replication | Replication dead since the **May 2026** switchover — zero `0-11-*` GTIDs ever applied; Nov 29 just froze the operator on top | Reseed replica via operator's documented replica recovery (PhysicalBackup + `bootstrapFrom`) |
+
+If the MariaDB CR is stuck `Ready=False(Updating)` with **zero operator log lines**
+(info level) and Backup CRs report "MariaDB not ready" while all pods are 2/2 Running,
+suspect a TLS wedge between operator and the **primary** pod before anything else.
+
+### Known issue: operator cert renewal expires the primary's in-memory cert mid-update
+
+**Symptom:** MariaDB CR stuck `Ready=False` / `Updated=False` reason `Updating` for days.
+Operator logs silent (no reconcile errors — the failure happens inside the TLS
+handshake, below the error-logging layer). All pods Running and Ready. Applications work
+fine (they connect via the primary Service and never verify with the operator's client
+identity). Operator-generated resources (backup CronJobs, Database/User/Grant syncing)
+freeze.
+
+**Cause:** mariadb-operator renews its leaf certificates every ~60 days (90-day life,
+renewed at 66%). Renewal only takes effect when a pod restarts — the running `mariadbd`
+keeps the old cert in memory. The operator rolls pods via
+`updateStrategy: ReplicasFirstPrimaryLast` (replicas first, primary last). If the old
+cert **expires inside that window** (or the update is interrupted before the primary is
+restarted), the operator can no longer TLS-connect to the primary: every reconcile
+aborts mid-handshake. The update that would fix the cert is the thing the cert breakage
+blocks — deadlock.
+
+**Diagnosis:**
+```bash
+# Primary aborting unauthenticated connections from the operator pod IP
+kubectl logs -n mariadb mariadb-1 -c mariadb --tail=2000 | grep 'Aborted connection'
+# → "[Warning] Aborted connection ... user: 'unauthenticated' host: '10.42.x.x'
+#    (This connection closed normally without authentication)"
+
+# Cert validity — compare notAfter against when Ready went False
+kubectl get secret -n mariadb mariadb-server-cert -o jsonpath='{.data.tls\.crt}' \
+  | base64 -d | openssl x509 -noout -dates
+
+# When did Ready flip?
+kubectl get mariadb mariadb -n mariadb -o jsonpath='{.status.conditions[?(@.type=="Ready")].lastTransitionTime}'
+```
+
+Confirming signature: the operator connects and aborts every ~30s (client-side TLS
+verify failure — the *client* closes, so the server logs "closed normally"), and the
+wedge's start time equals the old cert's `notAfter` to the minute.
+
+**Fix:** restart the primary pod (`kubectl delete pod -n mariadb mariadb-<primary>`) so
+`mariadbd` loads the renewed cert. Before doing so, disable both promotion paths
+(`updateStrategy.type: "Never"` + `replication.primary.autoFailover: false` in
+`apps/mariadb/mariadb-mariadb.yaml`) if the replica is stale — otherwise the
+now-unwedgeable update flow may switchover to a stale replica
+(`FurthestAdvancedReplica` promotes the sole candidate once it has any replication
+status). Full guarded procedure:
+`docs/plans/2026-12-09-001-fix-mariadb-cert-wedge-recovery-plan.md`.
+
+**Prevention:** upstream mariadb-operator issue #2083 tracks in-place TLS reload
+(FLUSH SSL) — upgrade when released. Until then: alert on `Ready=False` > 1h (this
+wedge is completely silent), and keep the operator upgraded (v26.10.x hardened
+replication/rolling-update orchestration).
+
+### Known issue: broken replica silently never catches up (GTID lineage divergence)
+
+**Symptom:** `ReplicationConfigured=True` condition, both pods Running, but
+`SHOW REPLICA STATUS` on the replica returns **zero rows**. No errors anywhere.
+
+**Cause:** after a primary switchover, the operator never re-established replication on
+the old primary's pod (observed: switchover 2026-05-03, replication absent since).
+`ReplicationConfigured=True` is a stale condition — it does not mean replication is
+currently running. Async + semiSync off means nothing surfaces the loss: apps only use
+the primary.
+
+**Diagnosis (trust GTIDs, not conditions):**
+```bash
+kubectl exec -n mariadb mariadb-0 -c mariadb -- env MYSQL_PWD="$PW" mariadb -uroot \
+  -e "SHOW REPLICA STATUS\G; SELECT @@gtid_binlog_pos, @@gtid_current_pos;"
+# Compare against the primary's @@gtid_binlog_pos. Replica pos must contain the
+# primary's domain/server sequence (e.g. 0-11-<n>). Absent = never replicated.
+```
+
+**Fix:** a diverged-lineage replica cannot catch up (GTID strict mode rejects replaying
+`0-11-*` over a server holding its own `0-10-*` sequence in the same domain). Reseed
+from scratch using the operator's documented replica recovery: configure
+`spec.replication.replica.bootstrapFrom` (PhysicalBackup template) +
+`spec.replication.replica.recovery.enabled: true`, then delete the replica's PVC and
+pod — the broken replica reports error 1236 and the operator restores it from a fresh
+physical backup of the primary. See
+`docs/plans/2026-12-09-001-fix-mariadb-cert-wedge-recovery-plan.md` (Phase 2).
+
+**Prevention:** keep replica recovery enabled permanently; alert on replication
+absence/lag via the exporter metrics (operator v26.6.0+ exposes replication role
+labels).
+
+---
+
 ## DNS
 
 ### TL;DR — what has actually gone wrong in this cluster
