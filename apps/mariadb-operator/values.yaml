@@ -1,6 +1,6 @@
 # mariadb-operator Helm values
-# Chart: mariadb-operator/mariadb-operator  Version: 26.3.0
-# Full values reference: helm show values mariadb-operator/mariadb-operator --version 26.3.0
+# Chart: mariadb-operator/mariadb-operator  Version: 26.10.2
+# Full values reference: helm show values mariadb-operator/mariadb-operator --version 26.10.2
 
 # Monitoring is disabled until Prometheus/Grafana is added to the stack.
 # When that happens, enable metrics and configure a ServiceMonitor.

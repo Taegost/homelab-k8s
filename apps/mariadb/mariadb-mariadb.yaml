@@ -32,6 +32,23 @@ spec:
   # increasing to 3 for an additional read replica.
   replicas: 2
 
+  # Data-plane auto-update: when the operator version changes, the operator
+  # rolls the init + agent containers (the "data-plane") in the pod template
+  # to match its own version. mariadb-operator 26.6.0/26.10.0/26.10.1 upgrades
+  # REQUIRE this — the init container renders the replication config and the
+  # agent serves the replication liveness probe, and a new operator expecting
+  # an old data-plane is unsupported. type stays undeclared so the operator
+  # default (ReplicasFirstPrimaryLast) governs: the replica rolls first, the
+  # primary last, with replication catching up in between.
+  # Upstream suggests reverting this flag to false after each roll to avoid
+  # unexpected updates — sound for multi-cluster fleets, wrong for this repo:
+  # every 26.x upgrade guide so far has required the data-plane to track the
+  # operator, so keeping it true makes future operator upgrades a single
+  # targetRevision bump with no flag dance. The roll only happens when the
+  # operator Deployment image actually changes (a deliberate git merge).
+  updateStrategy:
+    autoUpdateDataPlane: true
+
   rootPasswordSecretKeyRef:
     # Secret lives in the mariadb namespace — see sealedsecret-mariadb-root.yaml
     name: mariadb-root

@@ -13,8 +13,14 @@
 # ServerSideApply is required: mariadb-operator CRDs contain fields that
 # exceed the kubectl annotation size limit under client-side apply.
 #
-# To upgrade the operator: update targetRevision and check the changelog at
-# https://github.com/mariadb-operator/mariadb-operator/releases
+# To upgrade the operator: update targetRevision here AND in
+# apps/manifests/mariadb-operator-crds.yaml (both charts in lockstep), then
+# check the changelog at
+# https://github.com/mariadb-operator/mariadb-operator/releases and the
+# per-version upgrade guides in docs/releases/UPGRADE_*.md upstream.
+# 26.6.0+ upgrades also require the MariaDB data-plane (init + agent
+# containers) to roll to the operator version — see the updateStrategy block
+# in apps/mariadb/mariadb-mariadb.yaml.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -28,7 +34,7 @@ spec:
     # Source 1: The mariadb-operator Helm chart
     - repoURL: https://mariadb-operator.github.io/mariadb-operator
       chart: mariadb-operator
-      targetRevision: 26.3.0
+      targetRevision: 26.10.2
       helm:
         valueFiles:
           - $values/apps/mariadb-operator/values.yaml
