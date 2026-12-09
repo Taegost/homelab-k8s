@@ -11,7 +11,7 @@ Cluster-level diagnostics and known gotchas. Add a section here whenever you res
 | Incident | Looked like | Actually was | Fix |
 |----------|-------------|--------------|-----|
 | MariaDB stuck `Ready=False(Updating)` (2026-11-29) | Operator hung / needs restart | Primary pod serving a server cert that expired mid-rolling-update; operator's TLS verification rejects it, update can never finish | Restart primary pod to load the renewed cert. Full runbook: `docs/plans/2026-12-09-001-fix-mariadb-cert-wedge-recovery-plan.md` |
-| "Replica" mariadb-0 not replicating | Nov 29 update broke replication | Replication dead since the **May 2026** switchover — zero `0-11-*` GTIDs ever applied; Nov 29 just froze the operator on top | Reseed replica via operator's documented replica recovery (PhysicalBackup + `bootstrapFrom`) |
+| "Replica" mariadb-0 not replicating | Nov 29 update broke replication | Replication dead since the **May 2026** switchover — zero `0-11-*` GTIDs ever applied; Nov 29 just froze the operator on top | Align `spec.podIndex` with the actual primary and restart the primary pod — operator re-establishes replication; converged via binlog replay 2026-12-09 (no reseed). Reseed only if the primary's binlog history is genuinely incomplete |
 
 If the MariaDB CR is stuck `Ready=False(Updating)` with **zero operator log lines**
 (info level) and Backup CRs report "MariaDB not ready" while all pods are 2/2 Running,
@@ -101,25 +101,36 @@ kubectl exec -n mariadb mariadb-0 -c mariadb -- env MYSQL_PWD="$PW" mariadb -uro
 # primary's domain/server sequence (e.g. 0-11-<n>). Absent = never replicated.
 ```
 
-**Fix:** a diverged-lineage replica cannot catch up when GTID strict mode rejects its
-start position or a replayed event. Rejection requires one of: (a) the start GTID is
-missing from the primary's binlog, or (b) a replayed event's sequence number is lower
-than the replica's last applied sequence in that domain. A server-ID change alone does
-NOT trigger rejection — a replica holding `0-10-334` accepts higher-sequence `0-11-*`
-events fine. In this cluster's May 2026 switchover the promotion restarted the new primary's own
-counter at `0-11-1`, below the replica's `0-10-334` — out-of-order, rejected (1236/1948).
-Confirm one of the rejection conditions via the GTID queries above (or an observed
-replication error 1236/1948) BEFORE reseeding — the reseed deletes the replica's PVC.
-Reseed from scratch using the operator's documented replica recovery: configure
-`spec.replication.replica.bootstrapFrom` (PhysicalBackup template) +
-`spec.replication.replica.recovery.enabled: true`, then delete the replica's PVC and
-pod — the broken replica reports error 1236 and the operator restores it from a fresh
-physical backup of the primary. See
-`docs/plans/2026-12-09-001-fix-mariadb-cert-wedge-recovery-plan.md` (Phase 2).
+**Fix (cheapest first):**
 
-**Prevention:** keep replica recovery enabled permanently; alert on replication
-absence/lag via the exporter metrics (operator v26.6.0+ exposes replication role
-labels).
+1. **Check the lineage before assuming reseed.** Strict mode only rejects when (a) the
+   start GTID is missing from the primary's binlog, or (b) a replayed event's sequence
+   number is lower than the replica's last applied sequence in that domain. A server-ID
+   change alone does NOT trigger rejection — MariaDB sequence numbers are per-domain
+   and monotonic across server IDs, so a replica holding `0-10-334` accepts
+   higher-sequence `0-11-*` events fine. In the May 2026 switchover the new primary's
+   first own transaction was `0-11-335` — the exact sequence continuation of the old
+   primary's `0-10-334` — so with never-expiring binlogs the whole post-switchover
+   history was replayable. (Initially misdiagnosed here as a counter restart at
+   `0-11-1` requiring reseed; falsified 2026-12-09 when un-wedging the operator let
+   replication replay from an empty position and converge — no reseed, no 1236.)
+2. **Un-wedge + realign:** restart the primary pod (loads the renewed cert), set
+   `spec.replication.primary.podIndex` to the actual primary so replication
+   reconciliation un-gates, and let the operator's ConfigureReplica re-establish
+   replication over the replica's existing data base.
+3. **Reseed only if the binlog is genuinely incomplete** (condition (a) above, or an
+   observed replication error 1236/1948): configure
+   `spec.replication.replica.bootstrapFrom` (PhysicalBackup template) +
+   `spec.replication.replica.recovery.enabled: true`, then delete the replica's PVC
+   and pod — the operator restores it from a fresh physical backup of the primary.
+   Kept as the playbook in
+   `docs/plans/2026-12-09-001-fix-mariadb-cert-wedge-recovery-plan.md` (Phase 2
+   record — dropped for this incident, not needed).
+
+**Prevention:** alert on replication absence/lag via the exporter metrics (operator
+v26.6.0+ exposes replication role labels). Optionally enable
+`spec.replication.replica.recovery` + `bootstrapFrom` as automatic-reseed hardening
+(not enabled in this cluster as of 2026-12-09).
 
 ---
 
