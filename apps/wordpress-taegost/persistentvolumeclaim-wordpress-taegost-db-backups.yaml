@@ -1,0 +1,40 @@
+# PersistentVolumeClaim — wordpress-taegost-db-backups
+#
+# SMB-backed storage for this app's nightly MariaDB dump (the backup-<app>-db
+# CR beside this file), dynamically provisioned by the smb-backups
+# StorageClass. One PVC per app keeps each database's dumps in its own
+# folder on the share.
+#
+# Deploys to the mariadb namespace (explicit below — NOT this app's
+# namespace): the mariadb-operator reconciles the Backup CR into a CronJob
+# there, so the dump volume must live where those jobs run. The file lives
+# in the app dir so all of the app's manifests stay in one place (same
+# pattern as the app's Database/User/Grant CRDs).
+#
+# On Unraid, data is stored at:
+#   /mnt/user/Backups/mariadb/wordpress-taegost-db-backups/
+# (the smb-backups subDir template is ${pvc.metadata.namespace}/${pvc.metadata.name})
+#
+# The PVC name is permanent API surface: the subDir template makes the PVC
+# name the share folder name, so renaming this PVC relocates the app's
+# backup history to a fresh empty folder. Pick the name once and keep it.
+#
+# The 10Gi request is nominal only: SMB-backed volumes are not pre-allocated
+# and the request is effectively ignored — the real ceiling is the Unraid
+# share's free space. Retention (maxRetention: 336h = 14 days on the Backup
+# CR) prunes old dumps.
+#
+# reclaimPolicy is Retain (set on the StorageClass) — deleting this PVC
+# does NOT delete the backup data on Unraid.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: wordpress-taegost-db-backups
+  namespace: mariadb
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: smb-backups
+  resources:
+    requests:
+      storage: 10Gi

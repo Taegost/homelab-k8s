@@ -1,0 +1,214 @@
+# ConfigMap -- mariadb-backup-verify-script
+#
+# The ONE shared verify script for every MariaDB backup verify CronJob (3
+# apps -- leantime, wordpress-taegost, wordpress-dng -- all CronJobs in the
+# mariadb namespace). Each job mounts this ConfigMap at /scripts and runs
+# `sh /scripts/mariadb-backup-verify.sh` -- through `sh` because ConfigMap
+# volumes mount files non-executable at mode 0644.
+#
+# The verify CronJob manifests live beside their app's other manifests at
+# apps/<app>/cronjob-<app>-backup-verify.yaml. The script is deliberately
+# app-agnostic: per-job environment variables (BACKUP_DIR, MIN_DUMP_BYTES,
+# ...) are the only knobs. Never fork this script for one app.
+#
+# Doctrine: this script is a dead-man's-switch for failures that never
+# redden the operator's own job -- a wedged ForbidConcurrent chain, an
+# absent Backup CR or operator, prune-everything after an operator gap, and
+# at-rest corruption on the share. The dump Job's exit codes already cover
+# connection, auth, missing-database, and I/O failures, so this script
+# re-checks NONE of those: it asks only "does a fresh, structurally valid
+# dump exist on the share". Database content is deliberately out of scope
+# (KTD4.D3 in docs/plans/2026-12-07-001-feat-mariadb-backup-crs-plan.md);
+# content assurance is the 14-day retention window plus restore drills.
+#
+# The script is READ-ONLY: it never writes, prunes, or deletes anything --
+# retention belongs to the operator's maxRetention. The verify jobs also
+# mount the backup PVC readOnly: true, so a write bug here is structurally
+# impossible to act on.
+#
+# Operator documentation (schedules, verification semantics, restore
+# procedure, new-app steps) lives in docs/mariadb-backups.md.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mariadb-backup-verify-script
+  namespace: mariadb
+data:
+  mariadb-backup-verify.sh: |
+    #!/bin/sh
+    # mariadb-backup-verify.sh -- read-only verify of ONE MariaDB backup
+    # folder: the newest backup.*.sql.gz must exist, pass `gzip -t`
+    # integrity, optionally clear a size floor, and be fresher than
+    # MAX_DUMP_AGE_HOURS. Exit 0 means a green verify job always proves a
+    # fresh, structurally valid dump exists on the share. Shared by all 3
+    # verify CronJobs (apps/<app>/cronjob-<app>-backup-verify.yaml,
+    # namespace mariadb); each mounts this ConfigMap at /scripts and invokes
+    # `sh /scripts/mariadb-backup-verify.sh` -- via sh because ConfigMap
+    # volumes mount files 0644 (non-executable). Configuration is 100%
+    # environment:
+    #
+    #   BACKUP_DIR         folder to check (default /backups -- the job's
+    #                      PVC, mounted READ-ONLY by every verify CronJob)
+    #   MIN_DUMP_BYTES     size floor in bytes; checked ONLY when > 0.
+    #                      Default 0 = floor DISABLED (KTD4.D3): an empty or
+    #                      freshly provisioned database dumping tiny is a
+    #                      correct green, and the dump Job's exit codes
+    #                      already redden dump-side failures. Per-app opt-in.
+    #   MAX_DUMP_AGE_HOURS freshness window (default 25)
+    #   TZ                 timezone for age MESSAGES (default
+    #                      America/New_York; the CronJobs set it explicitly).
+    #                      Age MATH is epoch seconds and TZ-independent.
+    #
+    # Why the default window is 25h and not 24h: verify runs ~20-40 minutes
+    # after its nightly dump, so a healthy dump is minutes old. If tonight's
+    # dump never starts (Backup CR deleted, operator down, wedged before the
+    # first byte), yesterday's file sits at ~24h40m at verify time -- still
+    # green TONIGHT, and the SECOND consecutive miss goes red the next night
+    # at ~48h. One clean miss is tolerated; a broken pipeline is caught on
+    # the following night. That is the dead-man's-switch cadence.
+    #
+    # Read-only by contract: nothing below writes, prunes, or deletes --
+    # the operator owns retention. Every failure exits non-zero with a
+    # one-line cause on stderr; success prints one "Verify OK:" line.
+    #
+    # Operator docs: docs/mariadb-backups.md.
+
+    set -eu
+
+    # --- Configuration ---------------------------------------------------------
+
+    # ${VAR:-default} treats unset AND empty the same, so a CronJob can set a
+    # knob to "" and still get the fleet default (mirrors the pg_dump script).
+    BACKUP_DIR="${BACKUP_DIR:-/backups}"
+    MIN_DUMP_BYTES="${MIN_DUMP_BYTES:-0}"
+    MAX_DUMP_AGE_HOURS="${MAX_DUMP_AGE_HOURS:-25}"
+
+    # Message timezone only (see the env contract above): date +%s and stat
+    # are TZ-independent; the `date -d @<epoch>` below renders in TZ.
+    # Exported so the date subprocesses inherit it.
+    TZ="${TZ:-America/New_York}"
+    export TZ
+
+    # --- Numeric env guards (FIRST -- nothing else runs before these) -----------
+    #
+    # Both knobs feed numeric tests and arithmetic below, and dash reads
+    # leading-zero literals as octal ($((010)) is 8, $((08)) aborts the
+    # shell), so a zero-padded value must never reach the math. The guards
+    # reject the whole leading-zero CLASS (0*), not enumerated spellings --
+    # no value in that class means what the operator typed (verified matrix
+    # in docs/solutions/logic-errors/posix-shell-arithmetic-leading-zero-guard.md).
+    # A '-' is not a digit, so *[!0-9]* rejects negatives in the same breath;
+    # '' is defense in depth (${VAR:-default} already maps empty to the
+    # default, so '' is unreachable in practice).
+
+    # MIN_DUMP_BYTES is the one carve-out: a BARE 0 means "floor disabled"
+    # (the KTD4.D3 default) and is accepted. The exact-0 branch must come
+    # BEFORE the 0* catch-all, or the bare-0 acceptance would be shadowed.
+    # Everything else -- empty, non-numeric, negative, any leading-zero
+    # spelling (00, 010, 08) -- is rejected outright.
+    case "$MIN_DUMP_BYTES" in
+        0) ;;
+        ''|*[!0-9]*|0*)
+            echo "ERROR: MIN_DUMP_BYTES must be a positive integer with no leading zeros, or exactly 0 to disable the floor (got: '$MIN_DUMP_BYTES')." >&2
+            exit 1
+            ;;
+    esac
+
+    # MAX_DUMP_AGE_HOURS has no carve-out: a 0 in any spelling would fail
+    # every verify forever (a fresh dump is always at least seconds old), so
+    # the window must be strictly positive. Same class-rejection as the
+    # pg_dump script's MAX_BACKUPS.
+    case "$MAX_DUMP_AGE_HOURS" in
+        ''|*[!0-9]*|0*)
+            echo "ERROR: MAX_DUMP_AGE_HOURS must be a positive integer with no leading zeros (got: '$MAX_DUMP_AGE_HOURS')." >&2
+            exit 1
+            ;;
+    esac
+
+    # --- Newest dump --------------------------------------------------------------
+
+    # The operator names dumps backup.<RFC3339 UTC>.sql.gz and writes them
+    # straight to their final filename (KTD8.D1: no hidden temp ever wears a
+    # matching name -- the compress stage's .tmp suffix cannot match this
+    # glob, while a partial DUMP does, which is exactly the same-night catch
+    # this check exists for). The operator's 0-backup-target.txt bookkeeping
+    # file does not match the glob either. Operator filenames carry no
+    # whitespace (RFC3339 punctuation only), so line-oriented ls output is
+    # safe. ls -t sorts newest-mtime-first; head takes one. The 2>/dev/null
+    # hides only ls's no-match/unreadable-dir error -- an empty or missing
+    # folder lands in the same empty-NEWEST branch and fails naming the
+    # folder, which is the dead-man's-switch's core report.
+    NEWEST=$(ls -1t "$BACKUP_DIR"/backup.*.sql.gz 2>/dev/null | head -n 1)
+    if [ -z "$NEWEST" ]; then
+        echo "ERROR: no backup.*.sql.gz exists in $BACKUP_DIR -- nothing dumped (absent Backup CR, down operator, wedged chain, or pruned folder); no dump-side job could have gone red for this." >&2
+        exit 1
+    fi
+
+    # --- Integrity ------------------------------------------------------------------
+
+    # gzip -t decompresses the entire stream and checks its CRC -- the
+    # cheapest whole-content structural proof. Two green-job corruption
+    # classes land here: a dump killed mid-write (the init container writes
+    # plain SQL directly into the final .sql.gz name, so the partial file
+    # wears a gzip name it cannot pass), and at-rest damage on the SMB
+    # share after a green job. gzip prints its own detail line to stderr
+    # just above ours. gzip 1.12 is present in mariadb:12.2.2 (confirmed
+    # 2026-12-08 via docker run).
+    if ! gzip -t "$NEWEST"; then
+        echo "ERROR: newest dump $NEWEST fails gzip integrity -- truncated or corrupt." >&2
+        exit 1
+    fi
+
+    # --- Size floor (opt-in -- skipped entirely at the default 0) --------------------
+
+    # KTD4.D3: the floor ships disabled. A legitimately empty or newly
+    # provisioned database dumps tiny and MUST stay green -- the repo's
+    # phased runbooks create each database days before the app populates
+    # it, so a default floor would false-alarm through every new app's
+    # first nights. An app opts in via MIN_DUMP_BYTES in its verify
+    # CronJob env. The guards above guarantee the value is bare-0 or a
+    # leading-zero-free positive integer, so both numeric tests are safe.
+    # NOTE the contrast with the pg_dump script: an undersized dump is
+    # REPORTED, never removed -- this script deletes nothing.
+    FILE_SIZE=$(wc -c < "$NEWEST")
+    if [ "$MIN_DUMP_BYTES" -gt 0 ] && [ "$FILE_SIZE" -lt "$MIN_DUMP_BYTES" ]; then
+        echo "ERROR: newest dump $NEWEST is $FILE_SIZE bytes -- below the MIN_DUMP_BYTES floor ($MIN_DUMP_BYTES)." >&2
+        exit 1
+    fi
+
+    # --- Freshness --------------------------------------------------------------------
+
+    # mtime vs now in epoch seconds (TZ-independent); TZ only renders the
+    # human-readable mtime in the failure lines. GNU date's -d @<epoch> is
+    # fine here: the verify image is Ubuntu-based (mariadb:12.2.2), GNU
+    # coreutils throughout. The 25h-default semantics are in the header: one
+    # clean missed dump stays green, the second consecutive miss goes red.
+    NOW_S=$(date +%s)
+    MTIME_S=$(stat -c '%Y' "$NEWEST")
+    AGE_S=$((NOW_S - MTIME_S))
+
+    # Clock-skew guard (PR 95 review): a mtime more than 1h in the FUTURE is
+    # not a benign skew case. A far-future mtime keeps AGE_S negative
+    # FOREVER, so every later night's freshness test below passes without a
+    # new dump ever being written -- missed nights stay green indefinitely,
+    # which is exactly the silent-green failure class this dead-man's-switch
+    # exists to catch (KTD4). So it must fail loudly instead. Ordinary fresh
+    # timestamps stay green: a small negative age (a dump stamped seconds
+    # "ahead" of the verify pod's clock) is within the 1h allowance, which
+    # tolerates NTP skew between the NAS (stamping the mtime) and this pod.
+    if [ "$AGE_S" -lt -3600 ]; then
+        MTIME_HUMAN=$(date -d "@$MTIME_S" '+%Y-%m-%d %H:%M:%S %Z')
+        echo "ERROR: newest dump $NEWEST has a future mtime $MTIME_HUMAN -- clock skew $((-AGE_S / 3600))h ahead of now exceeds the 1h allowance; the freshness check would stay green forever." >&2
+        exit 1
+    fi
+
+    if [ "$AGE_S" -gt "$((MAX_DUMP_AGE_HOURS * 3600))" ]; then
+        MTIME_HUMAN=$(date -d "@$MTIME_S" '+%Y-%m-%d %H:%M:%S %Z')
+        echo "ERROR: newest dump $NEWEST is stale -- age $((AGE_S / 3600))h (mtime $MTIME_HUMAN) exceeds MAX_DUMP_AGE_HOURS ($MAX_DUMP_AGE_HOURS)." >&2
+        exit 1
+    fi
+
+    # --- Done ---------------------------------------------------------------------------
+
+    # One summary line, mirroring the pg_dump fleet's "Backup OK:" shape.
+    echo "Verify OK: dir=$BACKUP_DIR file=$NEWEST size=${FILE_SIZE}B age=$((AGE_S / 3600))h"

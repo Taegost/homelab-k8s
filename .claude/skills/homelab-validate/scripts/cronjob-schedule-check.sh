@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Verify no CronJob is scheduled inside the DST spring-forward dead hour.
+# Verify no CronJob (or scheduled Backup CR) is scheduled inside the DST
+# spring-forward dead hour.
 #
 # WHY HOUR 2 ET IS A DEAD HOUR:
 # On the spring-forward night (second Sunday in March in the US), local
@@ -12,6 +13,15 @@
 # 1:40, 3:00) — minute offsets within hour 2 do not help, the whole
 # 02:00–02:59 range vanishes.
 #
+# WHY Backup CRs ARE COVERED:
+# A scheduled mariadb-operator Backup (k8s.mariadb.com/v1alpha1) is
+# reconciled by the operator into a Kubernetes CronJob, with spec.timeZone
+# plumbed through — so a Backup scheduled 02:00–02:59 ET is skipped
+# silently once a year exactly like a hand-written CronJob. The Backup
+# schedule lives at the NESTED path spec.schedule.cron (spec.schedule is a
+# dict there, not a string); both shapes are read below and get identical
+# FAIL/WARN rules.
+#
 # SCOPING DECISIONS:
 #   - Enforcement targets America/New_York only (US/Eastern, its IANA
 #     link, is accepted as an alias). The repo fleet convention is ET;
@@ -22,17 +32,20 @@
 #   - An absent spec.timeZone is a WARN when the hour field includes 2:
 #     the job fires at 02:xx UTC, which is harmless for DST but almost
 #     never what an operator writing "2 AM" meant — flagged for intent.
-#   - The fleet scan covers apps/ (every deployed CronJob lives there).
-#     archived/ holds removed reference configs and docs/ holds embedded
-#     YAML examples — neither is deployed, so neither is scanned.
+#   - The fleet scan covers apps/ (every deployed CronJob and Backup CR
+#     lives there). archived/ holds removed reference configs and docs/
+#     holds embedded YAML examples — neither is deployed, so neither is
+#     scanned.
 #
 # INPUT HANDLING (mirrors smb-iocharset-check.sh):
-#   Fires when a STAGED .yaml/.yml contains `kind: CronJob` (bare or
-#   quoted — see the prefilter below) — selection is
-#   by index content (`git show ":<path>"`), so file naming cannot bypass
-#   it. Once triggered, it scans the ENTIRE CronJob fleet in apps/ from the
-#   working tree (not just staged files — the dead-hour rule is a fleet
-#   invariant), plus the staged files themselves via the index.
+#   Fires when a STAGED .yaml/.yml contains `kind: CronJob` or
+#   `kind: Backup` (bare or quoted, with any whitespace after the
+#   colon — see the prefilter below) — selection is by index content
+#   (`git show ":<path>"`), so file naming cannot bypass it. Once
+#   triggered, it scans the ENTIRE CronJob/Backup fleet in
+#   apps/ from the working tree (not just staged files — the dead-hour
+#   rule is a fleet invariant), plus the staged files themselves via the
+#   index.
 # Usage: ./cronjob-schedule-check.sh
 set -euo pipefail
 
@@ -103,15 +116,27 @@ def expand_hours(field):
             hours.add(h % 24)
     return hours
 
-def check_cronjob(doc):
+def check_schedule(doc):
+    # Two resource shapes share the identical rule set below:
+    #   kind: CronJob -> spec.schedule (string) + spec.timeZone
+    #   kind: Backup  -> spec.schedule.cron (nested; mariadb-operator
+    #                    reconciles it into a CronJob with the timeZone
+    #                    plumbed through, so the dead-hour skip applies
+    #                    identically)
+    kind = doc.get('kind', 'unknown')
     name = doc.get('metadata', {}).get('name', 'unknown')
+    label = f'{kind}/{name}'
     spec = doc.get('spec') or {}
-    schedule = spec.get('schedule')
+    if kind == 'Backup':
+        sched_spec = spec.get('schedule')
+        schedule = sched_spec.get('cron') if isinstance(sched_spec, dict) else None
+    else:
+        schedule = spec.get('schedule')
     tz = spec.get('timeZone')
     tz = tz.strip() if isinstance(tz, str) and tz.strip() else None
 
     if not schedule or not isinstance(schedule, str):
-        return 'WARN', f'CronJob/{name}: no schedule set — nothing to check'
+        return 'WARN', f'{label}: no schedule set — nothing to check'
 
     if schedule.startswith('@'):
         # Kubernetes @-descriptors, expanded to their equivalent hour set:
@@ -122,38 +147,38 @@ def check_cronjob(doc):
                           '@yearly', '@annually'):
             hours = {0}
         else:
-            return 'WARN', f'CronJob/{name}: unparseable schedule "{schedule}" — not checked'
+            return 'WARN', f'{label}: unparseable schedule "{schedule}" — not checked'
     else:
         fields = schedule.split()
         if len(fields) != 5:
-            return 'WARN', f'CronJob/{name}: schedule "{schedule}" is not 5-field crontab — not checked'
+            return 'WARN', f'{label}: schedule "{schedule}" is not 5-field crontab — not checked'
         try:
             hours = expand_hours(fields[1])
         except ValueError:
-            return 'WARN', f'CronJob/{name}: unparseable hour field in "{schedule}" — not checked'
+            return 'WARN', f'{label}: unparseable hour field in "{schedule}" — not checked'
 
     if tz is None:
         if 2 in hours:
-            return 'WARN', (f'CronJob/{name}: "{schedule}" fires at 02:xx UTC '
+            return 'WARN', (f'{label}: "{schedule}" fires at 02:xx UTC '
                             f'(no spec.timeZone — schedule is UTC, not ET; confirm that is intended)')
-        return 'PASS', f'CronJob/{name}: "{schedule}" no hour-2 exposure'
+        return 'PASS', f'{label}: "{schedule}" no hour-2 exposure'
 
     if hours == ALL_HOURS:
         # True hourly job: the skipped nonexistent-2AM fire costs nothing.
         if tz in ET_ALIASES:
-            return 'WARN', (f'CronJob/{name}: "{schedule}" runs every hour {tz} — the '
+            return 'WARN', (f'{label}: "{schedule}" runs every hour {tz} — the '
                             f'02:00–02:59 spring-forward fire is skipped once a year (accepted for hourly jobs)')
-        return 'PASS', f'CronJob/{name}: "{schedule}" hourly in {tz} — no ET dead-hour exposure'
+        return 'PASS', f'{label}: "{schedule}" hourly in {tz} — no ET dead-hour exposure'
 
     if 2 in hours:
         if tz in ET_ALIASES:
-            return 'FAIL', (f'CronJob/{name}: schedule "{schedule}" fires at 02:xx {tz} — '
+            return 'FAIL', (f'{label}: schedule "{schedule}" fires at 02:xx {tz} — '
                             f'02:00–02:59 does not exist on the spring-forward night and Kubernetes '
                             f'silently skips the job (no error anywhere). Move out of hour 2 entirely '
                             f'(minute offsets inside hour 2 do not help)')
-        return 'PASS', f'CronJob/{name}: "{schedule}" hour-2 fires in {tz} — outside the ET dead hour'
+        return 'PASS', f'{label}: "{schedule}" hour-2 fires in {tz} — outside the ET dead hour'
 
-    return 'PASS', f'CronJob/{name}: "{schedule}" no hour-2 exposure'
+    return 'PASS', f'{label}: "{schedule}" no hour-2 exposure'
 
 with open(sys.argv[1]) as fh:
     raw = list(yaml.safe_load_all(fh))
@@ -169,10 +194,11 @@ for doc in raw:
     else:
         docs.append(doc)
 
-statuses = [check_cronjob(doc) for doc in docs if doc.get('kind') == 'CronJob']
+statuses = [check_schedule(doc) for doc in docs
+            if doc.get('kind') in ('CronJob', 'Backup')]
 
 if not statuses:
-    print('    PASS: no CronJob resources in this file')
+    print('    PASS: no CronJob/Backup resources in this file')
     sys.exit(0)
 
 # rc 1 only on FAIL. WARN exits 0 (non-blocking), as does PASS — but a
@@ -188,11 +214,16 @@ for s, msg in statuses:
 sys.exit(0)
 PYEOF
 
-# Prefilter: any staged YAML mentioning `kind: CronJob` — bare or quoted.
-# YAML allows `kind: "CronJob"` (or single-quoted); grepping only the bare
-# literal let a quoted manifest skip the check entirely, and the fleet scan
-# below is no backstop for that (it grepped the same bare literal). Both
-# filters therefore match both forms. Reads INDEX content via
+# Prefilter: any staged YAML mentioning `kind: CronJob` or `kind: Backup`
+# — bare or quoted, with ANY amount of whitespace after the colon. YAML
+# allows `kind: "CronJob"` (or single-quoted), and `kind:  Backup` with
+# two spaces is the same mapping as one space (PR 95 review: the
+# single-space literal let the two-space form bypass BOTH filters — the
+# check printed its no-manifests PASS without validating anything).
+# Grepping only the bare literal had already let a quoted manifest skip
+# the check entirely, and the fleet scan below is no backstop for that
+# (it grepped the same literal). Both filters therefore match all of
+# these forms, for both kinds. Reads INDEX content via
 # `git show ":<path>"`, so selection cannot be bypassed by filename or
 # affected by unstaged working-tree edits.
 #
@@ -204,20 +235,23 @@ while IFS= read -r -d '' f; do
   # git show takes SIGPIPE on large blobs — under pipefail that reads as a
   # pipeline failure and the matched file is dropped. Over-matching is
   # harmless: this only decides whether to run the python checker, which
-  # prints "no CronJob resources" for a file without any.
-  if git show ":$f" 2>/dev/null | grep -E $'kind: ["\']?CronJob["\']?' >/dev/null; then
+  # prints "no CronJob/Backup resources" for a file without any.
+  if git show ":$f" 2>/dev/null | grep -E $'kind:[[:space:]]*["\']?(CronJob|Backup)["\']?' >/dev/null; then
     files+=("$f")
   fi
 done < <(git diff --cached --name-only -z --diff-filter=ACMR | grep -zE '\.(yaml|yml)$' || true)
 
 if [ ${#files[@]} -eq 0 ]; then
-  echo "PASS: no CronJob manifests in this change"
+  echo "PASS: no CronJob/Backup manifests in this change"
   exit 0
 fi
 
 # Fleet scan candidates: every apps/ file whose working-tree content
-# contains `kind: CronJob`, bare or quoted — same reason as the staged
-# prefilter: a quoted manifest must not escape the fleet invariant either.
+# contains `kind: CronJob` or `kind: Backup`, bare or quoted, with any
+# whitespace after the colon — same reason as the staged prefilter: a
+# quoted or extra-spaced manifest must not escape the fleet invariant
+# either, and Backup CRs reconcile into CronJobs (see header) so they sit
+# under the identical invariant. (Array keeps the historical `crons` name.)
 # -I skips binary; -Z keeps NUL-delimited paths.
 # grep prints absolute paths here; normalized to repo-relative so display
 # and the dedup key match the staged prefilter list.
@@ -225,7 +259,7 @@ fi
 crons=()
 while IFS= read -r -d '' f; do
   crons+=("${f#"$REPO_ROOT"/}")
-done < <(grep -rIlZ --include='*.yaml' --include='*.yml' -E $'kind: ["\']?CronJob["\']?' "$REPO_ROOT/apps" 2>/dev/null || true)
+done < <(grep -rIlZ --include='*.yaml' --include='*.yml' -E $'kind:[[:space:]]*["\']?(CronJob|Backup)["\']?' "$REPO_ROOT/apps" 2>/dev/null || true)
 
 failures=0
 
@@ -273,9 +307,9 @@ rm -f "$BLOB"
 
 if [ "$failures" -gt 0 ]; then
   echo ""
-  echo "FAIL: $failures CronJob file(s) scheduled inside the 02:00–02:59 ET DST dead hour"
+  echo "FAIL: $failures CronJob/Backup file(s) scheduled inside the 02:00–02:59 ET DST dead hour"
   exit 1
 fi
 
 echo ""
-echo "PASS: no CronJob fires inside the 02:00–02:59 ET DST dead hour"
+echo "PASS: no CronJob/Backup fires inside the 02:00–02:59 ET DST dead hour"

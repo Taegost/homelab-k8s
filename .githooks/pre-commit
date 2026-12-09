@@ -136,9 +136,10 @@ echo ""
 echo "[12/15] SMB iocharset check..."
 bash "$SCRIPTS/smb-iocharset-check.sh" || FAILED=1
 
-# 13. CronJob DST dead-hour check (script selects CronJob manifests by
-#     staged content, then scans the whole apps/ CronJob fleet — a fleet
-#     invariant, so a single touched CronJob re-validates all of them)
+# 13. CronJob DST dead-hour check (script selects CronJob AND Backup CR
+#     manifests by staged content, then scans the whole apps/ fleet of
+#     both kinds — a fleet invariant, so a single touched CronJob or
+#     Backup re-validates all of them)
 echo ""
 echo "[13/15] CronJob DST dead-hour check..."
 bash "$SCRIPTS/cronjob-schedule-check.sh" || FAILED=1
@@ -155,40 +156,43 @@ else
   echo "[14/15] Postgres version-pin lockstep — SKIP (no CNPG cluster or db-backup CronJob changed)"
 fi
 
-# 15. Repo test suite — the four self-contained behavior-test harnesses in
+# 15. Repo test suite — the five self-contained behavior-test harnesses in
 #     tests/ (they live outside .claude/skills/homelab-validate/ because
-#     they assert behavior, not repo state). Runs when EITHER backup
-#     script ConfigMap (db-backup-script, sealed-secrets-key-export), ANY
-#     tests/ harness, or EITHER covered check script
-#     (cronjob-schedule-check, postgres-version-pin-check) is staged: any
-#     of those can change what the cases assert or how the checks behave,
-#     so all four harnesses re-run together as one suite. All four test
-#     exactly what is being committed: EVERY harness runs against an INDEX
-#     SNAPSHOT — the files they touch (all four harnesses, both check
-#     scripts, and both backup-script ConfigMaps) are materialized from
-#     the index into a temp dir preserving the repo's relative layout,
-#     with a working-tree cp fallback only for files absent from the
-#     index (untracked), and the harnesses run from there: REPO_ROOT
-#     derives from $(dirname "$0")/.., so each harness resolves its
-#     subject inside the snapshot, never the real tree — the script
-#     harnesses' `git show :path` preference fails outside a git repo and
-#     falls back to the snapshot's ConfigMap copy, which IS the staged
-#     content. Running harnesses from the working tree (the old behavior)
-#     diverged from the commit under partial staging (git add -p): a
-#     harness or ConfigMap staged broken while its working-tree copy was
-#     already fixed passed the suite and still shipped broken.
-if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^apps/sealed-secrets-key-backup/configmap-sealed-secrets-key-export\.yaml$|^tests/|cronjob-schedule-check\.sh$|postgres-version-pin-check\.sh$'; then
+#     they assert behavior, not repo state). Runs when ANY backup script
+#     ConfigMap (db-backup-script, sealed-secrets-key-export,
+#     mariadb-backup-verify-script), ANY tests/ harness, or EITHER covered
+#     check script (cronjob-schedule-check, postgres-version-pin-check) is
+#     staged: any of those can change what the cases assert or how the
+#     checks behave, so all five harnesses re-run together as one suite.
+#     All five test exactly what is being committed: EVERY harness runs
+#     against an INDEX SNAPSHOT — the files they touch (all five
+#     harnesses, both check scripts, and all three backup-script
+#     ConfigMaps) are materialized from the index into a temp dir
+#     preserving the repo's relative layout, with a working-tree cp
+#     fallback only for files absent from the index (untracked), and the
+#     harnesses run from there: REPO_ROOT derives from $(dirname "$0")/..,
+#     so each harness resolves its subject inside the snapshot, never the
+#     real tree — the script harnesses' `git show :path` preference fails
+#     outside a git repo and falls back to the snapshot's ConfigMap copy,
+#     which IS the staged content. Running harnesses from the working tree
+#     (the old behavior) diverged from the commit under partial staging
+#     (git add -p): a harness or ConfigMap staged broken while its
+#     working-tree copy was already fixed passed the suite and still
+#     shipped broken.
+if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^apps/sealed-secrets-key-backup/configmap-sealed-secrets-key-export\.yaml$|^apps/mariadb/configmap-mariadb-backup-verify-script\.yaml$|^tests/|cronjob-schedule-check\.sh$|postgres-version-pin-check\.sh$'; then
   echo ""
-  echo "[15/15] Repo test suite (db-backup / sealed-secrets-key-export / cronjob-schedule / postgres-version-pin)..."
-  # Index snapshot for ALL four harnesses (see rationale above).
+  echo "[15/15] Repo test suite (db-backup / sealed-secrets-key-export / mariadb-backup-verify / cronjob-schedule / postgres-version-pin)..."
+  # Index snapshot for ALL five harnesses (see rationale above).
   SNAP=$(mktemp -d "${TMPDIR:-/tmp}/homelab-precommit-tests.XXXXXX")
-  mkdir -p "$SNAP/tests" "$SNAP/apps/postgres" "$SNAP/apps/sealed-secrets-key-backup" "$SNAP/.claude/skills/homelab-validate/scripts"
+  mkdir -p "$SNAP/tests" "$SNAP/apps/postgres" "$SNAP/apps/sealed-secrets-key-backup" "$SNAP/apps/mariadb" "$SNAP/.claude/skills/homelab-validate/scripts"
   for f in \
     tests/test-db-backup.sh \
     tests/test-sealed-secrets-key-export.sh \
     apps/postgres/configmap-db-backup-script.yaml \
     apps/sealed-secrets-key-backup/configmap-sealed-secrets-key-export.yaml \
+    apps/mariadb/configmap-mariadb-backup-verify-script.yaml \
     tests/test-cronjob-schedule-check.sh \
+    tests/test-mariadb-backup-verify.sh \
     tests/test-postgres-version-pin-check.sh \
     .claude/skills/homelab-validate/scripts/cronjob-schedule-check.sh \
     .claude/skills/homelab-validate/scripts/postgres-version-pin-check.sh
@@ -201,6 +205,7 @@ if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^
   done
   bash "$SNAP/tests/test-db-backup.sh" || FAILED=1
   bash "$SNAP/tests/test-sealed-secrets-key-export.sh" || FAILED=1
+  bash "$SNAP/tests/test-mariadb-backup-verify.sh" || FAILED=1
   bash "$SNAP/tests/test-cronjob-schedule-check.sh" || FAILED=1
   bash "$SNAP/tests/test-postgres-version-pin-check.sh" || FAILED=1
   rm -rf "$SNAP"

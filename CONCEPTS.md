@@ -66,7 +66,7 @@ A deployment pattern where an AI agent executes code in an isolated pod via SSH.
 A set of markdown files in `docs/solutions/base-images-*.md` that map container image types to their required Linux capabilities, privilege models, and port conventions. The pre-commit capability-check and the image-audit script auto-discover entries from this KB. Adding support for a new image type requires only creating a new KB file.
 
 ### Pre-Commit Validation Suite
-The automated check suite in `.githooks/pre-commit` that runs on every YAML commit. Always-on checks (sync waves, YAML validity, plaintext secrets, secret templates, :latest tag guard, SMB iocharset) plus conditional checks that fire only when their resource types are staged (IngressRoute, Longhorn fsGroup, NetworkPolicy, probe timeout, capability, env injection). The SMB iocharset check selects SMB manifests by staged content, so file naming cannot bypass it. The `/homelab-validate` skill runs the same suite manually. Check count changes as checks are added — the suite doc in `docs/solutions/tooling-decisions/` is the count's home, not here.
+The automated check suite in `.githooks/pre-commit` that runs on every YAML commit. Some checks are always-on; others fire only when their resource types are staged, and the split changes as checks are added — the suite doc under `docs/solutions/tooling-decisions/` is the authoritative list, not here. Only two checks select targets by staged content, so file naming cannot bypass those (SMB iocharset, CronJob/Backup schedule). The probe-timeout, capability, and env-injection checks gate on a staged filename containing `deployment` — a Deployment manifest in an unconventionally named file (e.g. `workload.yaml`) may not trigger them. The `/homelab-validate` skill runs the same suite manually.
 
 ### memory-tier
 A node label (`memory-tier=small`) that signals a node has limited memory. Lightweight workloads prefer small nodes (`operator: In`); heavy workloads avoid them (`operator: NotIn`). Uses `preferredDuringSchedulingIgnoredDuringExecution` — if all nodes carry the label, pods still schedule. Applied to control placement of memory-heavy apps (browsers, databases) vs lightweight services (API servers, agents).
@@ -76,6 +76,27 @@ A WordPress plugin in `wp-content/mu-plugins/` that loads before regular plugins
 
 ### Derived Image
 A container image that inherits from an upstream base image and adds application-specific layers (Python packages, system tools, config files). Used when the base image's install tree is immutable at runtime — packages must be baked in at build time. The deployment uses a mutable tag (e.g., `v2026`) with `imagePullPolicy: Always` so rebuilds are picked up automatically; immutable version tags are available for rollback.
+
+### Dead Hour
+The 02:00–02:59 ET window lost to the DST spring-forward transition. Kubernetes silently skips any CronJob scheduled inside it once a year — no error, just a missing run. The pre-commit CronJob schedule check hard-fails hour-2 schedules with `timeZone: America/New_York`/`US/Eastern` and re-validates the whole `apps/` CronJob and Backup fleet on any CronJob or Backup change — scheduled mariadb-operator Backup CRs reconcile into CronJobs (schedule at the nested `spec.schedule.cron`), so the dead-hour rule covers them identically. New schedules pick an hour outside 02:00–02:59 ET and clear of the slots already taken inside the 01:00–04:15 ET db-backup stagger window.
+
+## Backup Patterns
+
+### Atomic Publish
+The practice of writing a backup artifact to a hidden same-directory temp file and promoting it to its final name with a single rename, so no consumer ever sees a partial file under the final name.
+
+When an artifact and its checksum publish together, the artifact renames first and the checksum second — a crash between renames leaves an artifact without a valid checksum (treated as untrusted, never applied) rather than a checksummed partial. Hidden dot-file temp names never match retention globs, so temps are invisible to pruning by design. Producers that cannot publish atomically at every stage (an operator's dump job writing straight into the final name) are not trusted by naming — the [Dead Man's Switch](#dead-mans-switch) reds the stranded partial instead.
+
+### Orphan Sweep
+The startup-time cleanup that removes temp files stranded by a previous killed run, using an age threshold at or above the job's maximum possible runtime so a live concurrent run's temp is never reaped.
+*Avoid:* stale-temp sweep
+
+Best-effort by design — a failed sweep never fails the backup run. It is the only cleaner for hidden temps: an EXIT trap covers graceful exits only (kills run no trap), and retention globs skip dot-files. See also [Atomic Publish](#atomic-publish).
+
+### Dead Man's Switch
+A scheduled verification job that goes red when the expected backup artifact is missing, structurally invalid, or stale — the compensating control for failures that leave every producing job green, such as a wedged schedule chain, an absent or dead producer, mass pruning, or at-rest corruption.
+
+Read-only by doctrine: it never writes, prunes, or repairs, and mounts its target read-only so it physically cannot. A freshness window slightly longer than the production cadence tolerates one clean miss and reds on the second consecutive one. See also [Atomic Publish](#atomic-publish).
 
 ## Relationships
 

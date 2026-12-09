@@ -1,0 +1,163 @@
+# CronJob — <app>-backup-verify
+#
+# Nightly dead-man's-switch verification of this app's operator-produced
+# MariaDB dump. The mariadb-operator Backup CR (backup-<app>-db.yaml, in
+# this app's directory) owns the dump and its retention, and its Job's exit
+# codes already redden every dump-side failure (connection, auth, missing
+# database, I/O). This job answers the question no job ever reddens: is a
+# FRESH, structurally valid dump actually on the share? It catches the
+# failure classes the operator cannot see — a wedged ForbidConcurrent
+# chain, an absent Backup CR or operator (nothing ever runs, nothing goes
+# red), prune-everything after an operator gap, and at-rest corruption on
+# the share after a green job. Until backup-failure alerting lands
+# (Issue 90), a red run of this job is the only signal for those.
+#
+# Runs the ONE shared, env-driven verify script from the
+# mariadb-backup-verify-script ConfigMap
+# (apps/mariadb/configmap-mariadb-backup-verify-script.yaml) — the per-app
+# environment below is the only configuration; never fork the script for
+# one app. It checks the newest backup.*.sql.gz in /backups: exists,
+# passes gzip -t integrity, and is no older than MAX_DUMP_AGE_HOURS.
+# Operator docs (schedule table, floor policy, restore procedure):
+# docs/mariadb-backups.md.
+#
+# READ-ONLY BY DOCTRINE: this job never writes, prunes, or deletes — the
+# Backup CR owns dumping and the operator owns retention. The PVC is
+# mounted readOnly: true below, which makes violations structurally
+# impossible (a buggy or compromised job physically cannot touch the
+# backups).
+#
+# Deploys to the mariadb namespace (explicit below — NOT this app's
+# namespace) because the Backup CR it verifies, the script ConfigMap it
+# mounts, and the backup PVC it reads all live there. The file lives in
+# the app dir so all of the app's manifests stay in one place.
+#
+# The three per-app verify CronJobs are byte-identical except
+# metadata.name, the PVC claimName, and the cron minute — keep them that
+# way so the fleet stays auditably uniform.
+#
+# Schedule: this verify runs 20-40 minutes after this app's dump slot (dump
+# slots 01:05/01:20/01:35 ET sit +5 minutes past the Postgres fleet's slots
+# — different servers, safe concurrently, staggers NAS write load; see
+# backup-<app>-db.yaml for this app's dump time). Deliberately outside
+# 02:00–02:59 ET: that hour does not exist on the America/New_York
+# spring-forward night, and Kubernetes silently skips jobs scheduled inside
+# it once a year. Check the schedule table in docs/mariadb-backups.md
+# before taking a new slot.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: wordpress-taegost-backup-verify
+  namespace: mariadb
+spec:
+  schedule: "50 1 * * *"
+  # Without timeZone a Kubernetes CronJob schedule fires in UTC — timeZone
+  # makes the ET slot above fire at ET wall-clock time.
+  timeZone: "America/New_York"
+  # 3/3 rather than the repo CronJob precedent's 1/1 so recent failures
+  # stay inspectable until Issue 90 adds backup-failure alerting.
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  # Forbid stops only the SCHEDULER from stacking a second run beside a live
+  # one (a fire while the previous night's Job is still wedged under the
+  # deadline is skipped). Manual runs bypass it — kubectl create job --from
+  # ignores concurrencyPolicy — so wait for any live run to finish before
+  # triggering by hand (docs/mariadb-backups.md, "Triggering a job manually").
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      # A failed run surfaces immediately; the next nightly attempt is the
+      # retry — a red verify is a signal to investigate, not something to
+      # retry blindly.
+      backoffLimit: 0
+
+      # Deadline lives at the Job level: CronJobSpec has NO
+      # activeDeadlineSeconds field -- placed there, server-side apply
+      # prunes it silently and the bound never exists. A wedged verify must
+      # not linger: stat/list on the SMB share can stall, and 900s
+      # (~15 min) is far more than stat + gzip -t on MB-scale dumps needs.
+      activeDeadlineSeconds: 900
+      template:
+        spec:
+          automountServiceAccountToken: false
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+            # UID/GID 999 = the mariadb image's `mysql` user. Image audit
+            # verdict for mariadb:12.2.2: drop ALL, nothing added — the job
+            # only reads the read-only SMB mount and the ConfigMap script,
+            # and the entrypoint's gosu root-drop path (mariadbd startup)
+            # is never taken under this `sh` command override, so no
+            # SETUID/SETGID add-back is required.
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+          restartPolicy: Never
+          containers:
+            - name: verify
+              # Pinned to exactly match the cluster server's mariadb:12.2.2
+              # pin in apps/mariadb/mariadb-mariadb.yaml — the script needs
+              # only sh + gzip + stat, all present in the server image, so
+              # no separate client-image pin exists to drift. Any server
+              # image bump MUST bump this tag in the same PR.
+              image: mariadb:12.2.2
+              # Through sh because ConfigMap volumes mount files
+              # non-executable at mode 0644.
+              command:
+                - sh
+                - /scripts/mariadb-backup-verify.sh
+              env:
+                # Age math and failure messages follow TZ; set so they read
+                # ET like the schedule (unset, the image would use UTC,
+                # 4-5 hours off).
+                - name: TZ
+                  value: "America/New_York"
+                - name: BACKUP_DIR
+                  value: /backups
+                # Explicit; matches the script default. 25h so a missing
+                # nightly dump is caught the very next night without
+                # false-alarming inside the normal window.
+                - name: MAX_DUMP_AGE_HOURS
+                  value: "25"
+                # MIN_DUMP_BYTES deliberately unset — the size floor ships
+                # disabled fleet-wide (a legitimately empty or newly
+                # provisioned database dumping tiny is a correct green, not
+                # a failure; content assurance is the 14-day retention
+                # window plus restore drills, per docs/mariadb-backups.md).
+                # Per-app opt-in: add MIN_DUMP_BYTES here to floor this
+                # app's dumps.
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+              # stat + gzip -t over MB-scale dumps; not the dump itself.
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              volumeMounts:
+                - name: script
+                  mountPath: /scripts
+                  readOnly: true
+                # readOnly: true is the doctrine made structural — the
+                # verify layer is read-only (see header comment).
+                - name: backups
+                  mountPath: /backups
+                  readOnly: true
+          volumes:
+            # Shared verify script
+            # (apps/mariadb/configmap-mariadb-backup-verify-script.yaml).
+            - name: script
+              configMap:
+                name: mariadb-backup-verify-script
+            # Destination PVC of this app's Backup CR — same claimName as
+            # in backup-<app>-db.yaml. The smb-backups subDir template
+            # makes the PVC name the share folder name, so renaming it
+            # would orphan the backup history.
+            - name: backups
+              persistentVolumeClaim:
+                claimName: wordpress-taegost-db-backups

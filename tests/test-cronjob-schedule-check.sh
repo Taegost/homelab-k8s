@@ -11,8 +11,17 @@
 # @-descriptor expansion, the no-schedule WARN, and non-ET hour-2
 # timezones. It is
 # wired into .githooks/pre-commit as part of item 15 and runs whenever the
-# repo test suite's triggers are staged (the backup ConfigMap, any tests/
-# harness, or either content-selecting check script).
+# repo test suite's triggers are staged (the backup script ConfigMaps, any
+# tests/ harness, or either content-selecting check script).
+#
+# BACKUP CR SHAPE (plan 2026-12-07-001, U4 / KTD7): the check also covers
+# scheduled mariadb-operator Backup CRs, which the operator reconciles into
+# CronJobs with timeZone plumbed through -- same dead-hour skip, same
+# rules. Their schedule lives at the NESTED spec.schedule.cron (vs the
+# CronJob's flat spec.schedule). Cases 15-18 mirror the core CronJob
+# matrix (dead-hour FAIL, healthy pass, hourly WARN, absent-timeZone WARN)
+# against that nested shape; case 19 proves the staged-content trigger
+# selects `kind: Backup` and ignores unrelated YAML.
 #
 # ISOLATION (no real-repo mutation):
 #   - The check script derives EVERYTHING from `git rev-parse --show-toplevel`
@@ -32,11 +41,11 @@
 #   - Self-contained POSIX sh (runs under dash and bash): no cluster, no
 #     python invoked directly by the harness -- the check's own python is
 #     exercised through the script, as production does.
-#   - Each case builds a fresh fixture repo, stages one CronJob manifest,
-#     runs the check with cwd = fixture, and asserts the exit code plus
-#     output needles. Cases never share fixtures: the staged prefilter and
-#     fleet scan make each run see its whole fixture tree, so a shared tree
-#     would cross-contaminate results.
+#   - Each case builds a fresh fixture repo, stages one CronJob/Backup
+#     manifest, runs the check with cwd = fixture, and asserts the exit
+#     code plus output needles. Cases never share fixtures: the staged
+#     prefilter and fleet scan make each run see its whole fixture tree,
+#     so a shared tree would cross-contaminate results.
 #   - Severity mapping under test: FAIL (exit 1) is reserved for hour-2
 #     fires in an ET-named timeZone; WARN (exit 0) covers hourly ET jobs,
 #     absent timeZone at hour 2, and unparseable schedules (never a silent
@@ -45,8 +54,9 @@
 #
 # Usage: ./tests/test-cronjob-schedule-check.sh   (the pre-commit hook
 #        invokes it as `bash tests/test-cronjob-schedule-check.sh`)
-# Runtime budget: ~5 seconds on one core (20 fixture repos: 15 one-off
-# mkfixture calls + 2 unparseable-loop + 3 out-of-range-loop iterations).
+# Runtime budget: ~7 seconds on one core (28 fixture repos: 16 one-off
+# mkfixture calls + 7 mkbackup calls + 2 unparseable-loop + 3
+# out-of-range-loop iterations).
 
 set -u
 
@@ -125,6 +135,9 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE || true
 
 FIX=""          # current fixture repo root
 FIXN=0          # fixture counter (unique dir per case)
+FIXFILE=""      # staged manifest filename in the current fixture (the
+                # shared assert helpers grep it as the "staged file named"
+                # needle, so Backup cases need no duplicate helpers)
 LOG="$WORK/out.log"
 CHECK_RC=0
 
@@ -138,6 +151,7 @@ CHECK_RC=0
 mkfixture() {
     FIXN=$((FIXN + 1))
     FIX="$WORK/fx$FIXN"
+    FIXFILE=cronjob-test.yaml
     mkdir -p "$FIX" || die "cannot create fixture dir $FIX"
     git -C "$FIX" init -q 2>/dev/null || die "git init failed in $FIX"
     {
@@ -157,8 +171,42 @@ mkfixture() {
         echo "          containers:"
         echo "            - name: backup"
         echo "              image: postgres:18.3"
-    } > "$FIX/cronjob-test.yaml"
-    git -C "$FIX" add cronjob-test.yaml
+    } > "$FIX/$FIXFILE"
+    git -C "$FIX" add "$FIXFILE"
+}
+
+# Build a fresh fixture repo holding ONE mariadb-operator Backup CR,
+# staged -- same contract as mkfixture but the Backup CRD shape: the
+# schedule nests at spec.schedule.cron (KTD7). Mirrors the real U1 CRs
+# (apiVersion k8s.mariadb.com/v1alpha1). Note the file is deliberately
+# NOT named like a CronJob manifest: selection is by staged content, and
+# the assert helpers prove the check names whatever file it flagged.
+#   $4 = full `kind:` line override (optional; default "kind: Backup") --
+#        lets a case stage YAML spelling variants of the kind line, e.g.
+#        `kind:  Backup` with two spaces after the colon (valid YAML,
+#        same mapping), that both content filters must still catch
+#        (PR 95 review, finding 1).
+mkbackup() {
+    FIXN=$((FIXN + 1))
+    FIX="$WORK/fx$FIXN"
+    FIXFILE=backup-test.yaml
+    mkdir -p "$FIX" || die "cannot create fixture dir $FIX"
+    git -C "$FIX" init -q 2>/dev/null || die "git init failed in $FIX"
+    {
+        echo "apiVersion: k8s.mariadb.com/v1alpha1"
+        echo "${4:-kind: Backup}"
+        echo "metadata:"
+        echo "  name: $3"
+        echo "spec:"
+        echo "  mariaDbRef:"
+        echo "    name: mariadb"
+        echo "  schedule:"
+        echo "    cron: \"$1\""
+        if [ -n "$2" ]; then
+            echo "  timeZone: \"$2\""
+        fi
+    } > "$FIX/$FIXFILE"
+    git -C "$FIX" add "$FIXFILE"
 }
 
 # Run the check script with cwd = the current fixture. Combined output
@@ -169,11 +217,13 @@ run_check() {
 }
 
 # Shared assertions for a FAIL case: exit 1, severity named, staged file
-# identified. $1 = extra needle required in the output (the rule that fired).
+# identified. $1 = extra needle required in the output (the rule that
+# fired). The staged-file needle is $FIXFILE, set by mkfixture/mkbackup,
+# so CronJob and Backup cases share this helper unchanged.
 assert_fail_case() {
     a_rc 1 "$CHECK_RC" "check exits 1 on FAIL"
     a_grep "FAIL" "$LOG" "FAIL severity line"
-    a_grep "cronjob-test.yaml" "$LOG" "staged file named"
+    a_grep "$FIXFILE" "$LOG" "staged file named"
     a_grep "$1" "$LOG" "fired-rule message"
 }
 
@@ -385,7 +435,7 @@ mkdir -p "$FIX/apps/ok"
 } > "$FIX/apps/ok/cronjob-ok.yaml"
 run_check
 a_rc 0 "$CHECK_RC" "clean fleet run"
-a_grep "PASS: no CronJob fires inside" "$LOG" "final PASS summary"
+a_grep "PASS: no CronJob/Backup fires inside" "$LOG" "final PASS summary"
 a_not_grep "WARN" "$LOG" "no WARN in clean run"
 a_not_grep "FAIL" "$LOG" "no FAIL in clean run"
 end_case
@@ -429,6 +479,142 @@ a_rc 1 "$CHECK_RC" "fleet-scan branch (quoted kind)"
 a_grep "FAIL" "$LOG" "fleet-scan branch (quoted kind)"
 a_grep "apps/bad/cronjob-bad.yaml" "$LOG" "fixture fleet file named"
 a_grep "fleet-quoted-dead-hour" "$LOG" "fixture CronJob name named"
+end_case
+
+# --- Cases 15-18: Backup CR shape (nested spec.schedule.cron) --------------------
+
+# A scheduled mariadb-operator Backup reconciles into a CronJob with
+# timeZone plumbed through (KTD7), so the identical FAIL/WARN/PASS matrix
+# must hold when the schedule is read from the NESTED spec.schedule.cron
+# path. Cases 15-18 replay the core CronJob matrix (cases 1-4) against
+# that shape via mkbackup; the message templates are shared, so the fired
+# -rule needles are identical too.
+
+begin_case "Backup '0 2 * * *' ET FAILs via the nested spec.schedule.cron read"
+mkbackup "0 2 * * *" "America/New_York" "backup-dead-hour"
+run_check
+assert_fail_case "02:xx America/New_York"
+a_grep "Move out of hour 2" "$LOG" "remediation hint"
+a_grep "Backup/backup-dead-hour" "$LOG" "Backup kind named in message"
+end_case
+
+begin_case "Backup '15 1 * * *' ET PASSes (hour 1, nested cron path)"
+mkbackup "15 1 * * *" "America/New_York" "backup-healthy"
+run_check
+assert_pass_case
+end_case
+
+begin_case "Backup '0 * * * *' hourly ET WARNs but exits 0"
+mkbackup "0 * * * *" "America/New_York" "backup-hourly"
+run_check
+assert_warn_case "accepted for hourly jobs"
+end_case
+
+begin_case "Backup '30 2 * * *' with no timeZone WARNs (nested shape, absent tz)"
+mkbackup "30 2 * * *" "" "backup-utc"
+run_check
+assert_warn_case "no spec.timeZone"
+end_case
+
+# --- Case 19: staged-content trigger selects Backup, ignores other YAML --------
+
+# Two fixtures, two directions. (a) A staged dead-hour Backup must FAIL --
+# proof the staged prefilter now selects `kind: Backup` and the nested
+# cron read path catches it. (b) A staged YAML file of an unrelated kind
+# (ConfigMap) must NOT trigger the check at all: the run exits early with
+# the no-manifests PASS, and an untracked dead-hour Backup planted under
+# apps/bad/ stays unscanned -- if the early exit ever regressed into a
+# fleet scan, that planted CR would FAIL the run.
+begin_case "staged Backup triggers the check; staged unrelated YAML does not"
+mkbackup "0 2 * * *" "America/New_York" "backup-trigger"
+run_check
+assert_fail_case "02:xx America/New_York"
+
+FIXN=$((FIXN + 1))
+FIX="$WORK/fx$FIXN"
+FIXFILE=configmap-unrelated.yaml
+mkdir -p "$FIX/apps/bad" || die "cannot create fixture dir $FIX"
+git -C "$FIX" init -q 2>/dev/null || die "git init failed in $FIX"
+{
+    echo "apiVersion: v1"
+    echo "kind: ConfigMap"
+    echo "metadata:"
+    echo "  name: unrelated-config"
+    echo "data:"
+    echo "  key: value"
+} > "$FIX/$FIXFILE"
+{
+    echo "apiVersion: k8s.mariadb.com/v1alpha1"
+    echo "kind: Backup"
+    echo "metadata:"
+    echo "  name: fleet-backup-dead-hour"
+    echo "spec:"
+    echo "  schedule:"
+    echo "    cron: \"0 2 * * *\""
+    echo "  timeZone: \"America/New_York\""
+} > "$FIX/apps/bad/backup-bad.yaml"
+git -C "$FIX" add "$FIXFILE"
+run_check
+a_rc 0 "$CHECK_RC" "unrelated staged YAML is non-blocking"
+a_grep "PASS: no CronJob/Backup manifests in this change" "$LOG" "early-exit PASS"
+a_not_grep "FAIL" "$LOG" "untracked apps/ Backup not fleet-scanned"
+end_case
+
+# --- Case 20: extra whitespace after `kind:` caught (PR 95 finding 1) -------------
+
+# YAML allows ANY amount of whitespace after a mapping colon: `kind:  Backup`
+# with two spaces is valid and semantically identical to one space. Both
+# selector regexes (staged prefilter and fleet scan) used to match exactly ONE
+# literal space, so a two-space manifest bypassed the prefilter AND the fleet
+# scan -- the check printed its no-manifests PASS without validating anything
+# (PR 95 review, finding 1). Two fixture directions, mirroring cases 13/14:
+# (a) a staged two-space Backup exercises the STAGED prefilter regex; (b) an
+# untracked apps/ two-space Backup beside a clean staged CronJob exercises the
+# FLEET-scan regex -- each regex is proven independently, so a future fix to
+# one line cannot hide a regression in the other.
+begin_case "two-space kind (kind:  Backup) caught by BOTH filters (staged + fleet)"
+mkbackup "0 2 * * *" "America/New_York" "backup-two-space-kind" 'kind:  Backup'
+run_check
+assert_fail_case "02:xx America/New_York"
+a_grep "Backup/backup-two-space-kind" "$LOG" "Backup kind named in message"
+
+FIXN=$((FIXN + 1))
+FIX="$WORK/fx$FIXN"
+FIXFILE=cronjob-clean-trigger.yaml
+mkdir -p "$FIX/apps/bad" || die "cannot create fixture dir $FIX"
+git -C "$FIX" init -q 2>/dev/null || die "git init failed in $FIX"
+{
+    echo "apiVersion: batch/v1"
+    echo "kind: CronJob"
+    echo "metadata:"
+    echo "  name: fleet-clean-trigger"
+    echo "spec:"
+    echo "  schedule: \"0 3 * * *\""
+    echo "  timeZone: \"America/New_York\""
+    echo "  jobTemplate:"
+    echo "    spec:"
+    echo "      template:"
+    echo "        spec:"
+    echo "          containers:"
+    echo "            - name: backup"
+    echo "              image: postgres:18.3"
+} > "$FIX/$FIXFILE"
+{
+    echo "apiVersion: k8s.mariadb.com/v1alpha1"
+    echo "kind:  Backup"
+    echo "metadata:"
+    echo "  name: fleet-two-space-dead-hour"
+    echo "spec:"
+    echo "  schedule:"
+    echo "    cron: \"0 2 * * *\""
+    echo "  timeZone: \"America/New_York\""
+} > "$FIX/apps/bad/backup-bad.yaml"
+git -C "$FIX" add "$FIXFILE"
+run_check
+a_rc 1 "$CHECK_RC" "fleet-scan branch (two-space kind)"
+a_grep "FAIL" "$LOG" "fleet-scan branch (two-space kind)"
+a_grep "apps/bad/backup-bad.yaml" "$LOG" "fixture fleet file named"
+a_grep "fleet-two-space-dead-hour" "$LOG" "fixture Backup name named"
 end_case
 
 # --- Summary ------------------------------------------------------------------

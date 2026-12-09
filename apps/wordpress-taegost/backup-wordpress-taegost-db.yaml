@@ -1,0 +1,72 @@
+# Backup — wordpress-taegost-db
+#
+# Nightly logical dump of the app's MariaDB database via mariadb-operator's
+# native Backup CRD — no hand-rolled dump script. The operator reconciles
+# this CR into a CronJob -> Job running mariadb-dump --single-transaction
+# --events --routines and derives the dump image from the MariaDB CR's
+# image pin, so there is no client-image version to drift.
+#
+# No credential refs exist on this CRD: the dump job authenticates as the
+# MariaDB superuser through the cluster's existing rootPasswordSecretKeyRef
+# (sealedsecret-mariadb-root.yaml in apps/mariadb/). The app's own
+# <app>-db-credentials secret is not referenced here and stays untouched.
+#
+# Deploys to the mariadb namespace (explicit below — NOT this app's
+# namespace), same as the app's Database CRD.
+#
+# Schedule is +5 minutes off the Postgres fleet's slot at the same hour —
+# different database servers, so concurrency is safe; the offset staggers
+# NAS write load and keeps the two fleets legible side by side. Nothing
+# schedules inside 02:00–02:59 ET: that hour does not exist on the
+# spring-forward night and Kubernetes silently skips a schedule inside it
+# once a year. timeZone is what makes the local-time cron correct
+# year-round — never drop it.
+#
+# maxRetention 336h = 14 days of nightly dumps, pruned by the operator by
+# filename-parsed date. Dump filenames are operator-chosen UTC
+# (backup.<RFC3339 UTC>.sql.gz) — browsing the share reads UTC, not ET.
+#
+# After the dump, the per-app verify CronJob
+# (cronjob-<app>-backup-verify.yaml, implementation unit U3) mounts this same PVC read-only and fails
+# red unless a fresh, gzip-valid dump exists. Full process:
+# docs/mariadb-backups.md.
+#
+# No sync-wave annotation: everything here syncs at wave 0 and the operator
+# re-reconciles the Backup into its CronJob after the PVC lands.
+apiVersion: k8s.mariadb.com/v1alpha1
+kind: Backup
+metadata:
+  name: wordpress-taegost-db
+  namespace: mariadb
+spec:
+  # The shared MariaDB cluster (apps/mariadb/mariadb-mariadb.yaml)
+  mariaDbRef:
+    name: mariadb
+  schedule:
+    cron: "20 1 * * *"
+    suspend: false
+  timeZone: America/New_York
+  # Operator default OnFailure restarts only the compress container on failure
+  # — the dump init container never reruns, so the compressor re-gzips the
+  # existing .sql.gz into a double-gzipped dump whose outer stream still passes
+  # verify's gzip -t. Never => failed pod replaced => init reruns => fresh dump.
+  restartPolicy: Never
+  compression: gzip
+  # 336h = 14 days of nightly dumps
+  maxRetention: 336h
+  # Exactly this app's database — never omitted (the cluster is shared, and
+  # omitting `databases` backs up ALL databases on it)
+  databases:
+    - wordpress-taegost
+  # Keep a few recent Jobs of each kind inspectable until Issue 90 alerting
+  # exists — failed Jobs are the only dump-side failure signal
+  failedJobsHistoryLimit: 3
+  successfulJobsHistoryLimit: 3
+  # Repo-managed PVC (persistentvolumeclaim-<app>-db-backups.yaml beside this
+  # file). NEVER the operator-templated spec.storage.persistentVolumeClaim
+  # form — that would create PVCs invisible to git and unrecoverable by
+  # ArgoCD.
+  storage:
+    volume:
+      persistentVolumeClaim:
+        claimName: wordpress-taegost-db-backups
