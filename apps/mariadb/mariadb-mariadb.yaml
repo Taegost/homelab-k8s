@@ -56,15 +56,21 @@ spec:
     # scenarios where a promoted replica diverges from the old primary.
     gtidStrictMode: true
     primary:
-      # podIndex must track the actual primary: operator v26.3.0 skips ALL
-      # replication reconciliation while spec.podIndex != status.currentPrimaryPodIndex
-      # (this exact mismatch froze replication silently for 7 months after the
-      # May 2026 switchover — see docs/troubleshooting.md → MariaDB). If an
-      # autoFailover ever moves the primary without a git change, update this
-      # field to match. Merging the Phase 3 revert (1 → 0) deliberately
-      # reintroduces the mismatch once: the operator switches over to the
-      # caught-up mariadb-0, which clears it and leaves status = 0 = spec.
-      podIndex: 0
+      # podIndex is deliberately NOT declared — the operator owns it at runtime.
+      # Operator v26.3.0 skips ALL replication reconciliation while
+      # spec.podIndex != status.currentPrimaryPodIndex, and failover/switchover
+      # works by the operator PATCHING spec.podIndex to the promoted pod. If git
+      # declares this field, ArgoCD selfHeal treats the operator's write as drift
+      # and reverts it — recreating the mismatch that froze replication silently
+      # for 7 months after the May 2026 switchover. Undeclared, the field behaves
+      # like the operator's other persisted defaults (port, suspend, tls): git
+      # never manages it, selfHeal leaves it alone, failover is fully hands-free.
+      # Operator default is 0, so removing the declaration still triggers the
+      # one-time Phase 3 switchover (operator writes 0, mismatches status 1).
+      # Manual switchover, if ever needed: kubectl patch the field in-cluster
+      # (the operator-documented method) — a git edit to this field is inert
+      # while undeclared and re-arms the selfHeal trap if re-declared.
+      # podIndex: 0
       # Automatically promote the replica if the primary is unreachable.
       autoFailover: true
       autoFailoverDelay: 0s

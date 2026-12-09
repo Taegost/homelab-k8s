@@ -79,16 +79,19 @@ the old primary's pod (observed: switchover 2026-05-03, replication absent since
 currently running. Async + semiSync off means nothing surfaces the loss: apps only use
 the primary.
 
-Why it never self-healed: git/ArgoCD held `spec.replication.primary.podIndex` at 0
-while the operator's `status.currentPrimaryPodIndex` moved to 1 in the switchover.
-Operator v26.3.0 gates ALL replication reconciliation on
-`IsReplicationSwitchoverRequired()` — while spec.podIndex != status primary, replica
-configuration AND replica recovery are both skipped
-(`pkg/controller/replication/controller.go:142`,
+Why it never self-healed: the operator patches BOTH `spec.replication.primary.podIndex`
+and `status.currentPrimaryPodIndex` on a failover/switchover (v26.3.0
+`triggerSwitchover`). Git DECLARED `podIndex: 0`, so ArgoCD selfHeal (`selfHeal: true`)
+treated the operator's spec write as drift and reverted it — leaving spec 0 vs status 1.
+v26.3.0 gates ALL replication reconciliation on `IsReplicationSwitchoverRequired()` —
+while spec.podIndex != status primary, replica configuration AND replica recovery are
+both skipped (`pkg/controller/replication/controller.go:142`,
 `internal/controller/mariadb_controller_replica_recovery.go:39`). The replication
 roles drift to `Unknown`, which also stops any switchover from firing — a silent
-total freeze. Check both fields whenever replication "should have" recovered after
-a switchover:
+total freeze. **Permanent fix (2026-12-09): `podIndex` is NOT declared in git** —
+the operator owns it at runtime, exactly like its other persisted defaults (port,
+suspend, tls), which selfHeal leaves alone because git never managed them. Check
+both fields whenever replication "should have" recovered after a switchover:
 ```bash
 kubectl get mariadb mariadb -n mariadb -o jsonpath='spec={.spec.replication.primary.podIndex} status={.status.currentPrimaryPodIndex}{"\n"}'
 ```

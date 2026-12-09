@@ -62,12 +62,16 @@ effect on pod restart; feature request for in-place FLUSH SSL. No released fix.
   transactions ever applied on mariadb-0** → replication dead since the **May 2026**
   switchover (PrimarySwitched condition 2026-05-03). Redundancy silently absent ~7 months.
 - Why it never self-healed: git/ArgoCD held `spec.replication.primary.podIndex` at 0
-  while the operator's `status.currentPrimaryPodIndex` moved to 1 in the May switchover.
-  v26.3.0 gates ALL replication reconciliation on `IsReplicationSwitchoverRequired()`
-  (spec.podIndex != status primary): while mismatched, replica configuration AND
-  replica recovery are both skipped (pkg/controller/replication/controller.go:142,
+  while the operator's `status.currentPrimaryPodIndex` moved to 1 in the May switchover
+  (the operator patches BOTH halves — v26.3.0 `triggerSwitchover` writes
+  `spec.podIndex` then status; ArgoCD selfHeal reverted the spec half because git
+  DECLARED the field, making the operator's write drift). v26.3.0 gates ALL replication
+  reconciliation on `IsReplicationSwitchoverRequired()` (spec.podIndex != status
+  primary): while mismatched, replica configuration AND replica recovery are both
+  skipped (pkg/controller/replication/controller.go:142,
   internal/controller/mariadb_controller_replica_recovery.go:39). Replication roles
   drifted to `Unknown`, so no switchover fired either — a silent total freeze.
+  **Fix for this class: never declare `podIndex` in git** (see Phase 3).
 - `ReplicationConfigured=True` condition is stale-true from 2026-05-02.
 - GTID lineages: originally diagnosed as disjoint — mariadb-1's own counter believed
   to have restarted at `0-11-1` after the May promotion (below mariadb-0's
@@ -131,15 +135,27 @@ primary. Docs: mariadb-operator v26.3.0 `docs/replication.md` "Replica recovery"
 
 ### Phase 3 — PR C: restore normal (branch fix/mariadb-cert-wedge-recovery-prc)
 Revert PR A guards: delete `updateStrategy` (default `ReplicasFirstPrimaryLast`
-returns), `autoFailover: true`, AND `podIndex: 0` — reverting reintroduces the
-spec/status mismatch (spec 0 vs status 1), which is precisely what triggers the
-operator's switchover to the now-caught-up mariadb-0 (safe: check 1 below verified
-lag 0 and GTID parity BEFORE merge). No `recovery.enabled`/`bootstrapFrom` to keep —
-Phase 2 was dropped. Operator completes: switchover to mariadb-0 (brief write pause
-during `ConfigurePrimary`), mariadb-1 reconfigured as replica, Ready=True.
+returns), `autoFailover: true`, and **comment out `podIndex` entirely** — do NOT
+re-declare it. Root-cause insight (Mike's): the May freeze was armed by git
+*declaring* podIndex, not by its value. v26.3.0 failover/switchover works by the
+operator patching `spec.podIndex` to the promoted pod; a git-declared field makes
+that write "drift" that ArgoCD selfHeal (`selfHeal: true` on this app) reverts →
+spec/status mismatch → v26.3.0 gates ALL replication reconciliation → freeze.
+Undeclared, the field behaves like the operator's other persisted defaults
+(`port: 3306`, `suspend: false`, `tls.enabled`, `replication.agent.*` — 23 fields
+verified living un-declared on the CR with the app Synced/Healthy): git never
+manages it, selfHeal leaves it alone, failover is fully hands-free.
+
+Switchover still fires once from this merge: git removal → nil → operator's
+`setSpecDefaults` (v26.3.0 mariadb_controller.go:919, a PERSISTED patch) writes its
+default `0` → `0 ≠ status 1` → mismatch → switchover to the now-caught-up mariadb-0
+(safe: check 1 below verified lag 0 and GTID parity BEFORE merge). No
+`recovery.enabled`/`bootstrapFrom` to keep — Phase 2 was dropped. Operator
+completes: switchover to mariadb-0 (brief write pause during `ConfigurePrimary`),
+mariadb-1 reconfigured as replica, Ready=True.
 
 Verification — timing matters: merging PR C itself triggers the switchover (the
-reverted podIndex reintroduces the spec/status mismatch), so run check 1 BEFORE
+operator defaulting reintroduces the spec/status mismatch), so run check 1 BEFORE
 merging PR C. `ConfigurePrimary` (v26.3.0 config.go:44-58) runs `STOP ALL SLAVES` +
 `RESET SLAVE ALL` and resets `gtid_slave_pos` on the promoted pod, so replica checks
 on mariadb-0 are only valid pre-promotion:
