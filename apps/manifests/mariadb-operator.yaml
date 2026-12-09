@@ -20,7 +20,8 @@
 # per-version upgrade guides in docs/releases/UPGRADE_*.md upstream.
 # 26.6.0+ upgrades also require the MariaDB data-plane (init + agent
 # containers) to roll to the operator version — see the updateStrategy block
-# in apps/mariadb/mariadb-mariadb.yaml.
+# in apps/mariadb/mariadb-mariadb.yaml and docs/mariadb-runbooks.md →
+# "Upgrading the operator" for the full procedure and rationale.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:

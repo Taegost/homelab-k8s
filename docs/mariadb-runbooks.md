@@ -275,6 +275,42 @@ kubectl get pvc -n mariadb
 
 ---
 
+## Upgrading the operator
+
+The operator version lives in two ArgoCD Application manifests that must move **in lockstep** (the operator crashes if the CRDs chart is older than the operator expects):
+
+1. `apps/manifests/mariadb-operator-crds.yaml` → `targetRevision` (wave -3)
+2. `apps/manifests/mariadb-operator.yaml` → `targetRevision` (wave -2)
+3. `apps/mariadb-operator/values.yaml` → header comment version
+
+Bump all three in one commit. Before bumping, read the release notes for every version you skip plus the per-version upgrade guides upstream (`docs/releases/UPGRADE_*.md` in the mariadb-operator repo) — the guides carry required migration steps (e.g. 26.6.0/26.10.0/26.10.1 mandated the data-plane update described below). The MariaDB **server** image (`spec.image`, currently `mariadb:12.2.2`) is a separate pin the operator never touches; a server bump is its own procedure, not part of an operator upgrade.
+
+### The data-plane and `autoUpdateDataPlane`
+
+Every MariaDB pod carries two containers sourced from the operator's own image — the **init container** (renders replication/TLS config at pod start) and the **agent sidecar** (serves replication probes, orchestrates physical backups). Together they are the "data-plane". The version lives only in the StatefulSet pod template — operator-owned, never in git, so ArgoCD cannot fight it.
+
+The MariaDB CR sets `updateStrategy.autoUpdateDataPlane: true` (see `apps/mariadb/mariadb-mariadb.yaml`):
+
+- **`false`** (upstream default): the data-plane freezes at its current version. Operator upgrades do not touch the pods until the flag is flipped.
+- **`true`**: when the operator image version changes, the operator rewrites the pod template and the StatefulSet rolls every pod — `ReplicasFirstPrimaryLast`, so the replica restarts and catches up first; the primary is never touched unless the replica came back healthy. A bad data-plane therefore stalls safely on the replica.
+
+**Why this repo keeps it `true` despite upstream suggesting reverting after each roll:** upstream's suggestion is fleet blast-radius control — with the flag set, an operator upgrade simultaneously restarts every MariaDB instance in the fleet, so multi-cluster operators prefer upgrading the operator first, then flipping clusters one at a time. Here there is one MariaDB CR and two pods, operator upgrades are deliberate human-merged PRs, and **every 26.x upgrade guide so far has required the data-plane to track the operator** — an unsupported new-operator/old-data-plane combination. Keeping the flag true makes upgrades correct by construction (the mismatch failure mode cannot happen) and keeps an upgrade to a single commit: the set-flag → upgrade → revert-flag dance cannot be expressed in one PR anyway, because ArgoCD syncs branch HEAD, not intermediate commits. If a second MariaDB cluster is ever added, revisit — that is the point where upstream's canary concern becomes real.
+
+### What to expect on merge
+
+ArgoCD syncs in wave order: CRDs app (-3) → operator app (-2). The new operator then rolls `mariadb-1` (replica), waits for it to rejoin and catch up, then rolls `mariadb-0` (primary). Expect seconds of write unavailability during the primary restart; async replication is caught up before it happens, so no data loss. Verify after the roll:
+
+```bash
+# Data-plane containers now match the operator version:
+kubectl get sts mariadb -n mariadb -o jsonpath='{range .spec.template.spec.initContainers[*]}{.name}: {.image}{"\n"}{end}{range .spec.template.spec.containers[*]}{.name}: {.image}{"\n"}{end'
+
+# Cluster healthy, no replication lag:
+kubectl get mariadb -n mariadb mariadb
+kubectl get pods -n mariadb
+```
+
+---
+
 ## Troubleshooting
 
 ### Cluster not reaching Ready state

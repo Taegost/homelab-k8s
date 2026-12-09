@@ -46,6 +46,8 @@ spec:
   # operator, so keeping it true makes future operator upgrades a single
   # targetRevision bump with no flag dance. The roll only happens when the
   # operator Deployment image actually changes (a deliberate git merge).
+  # Full upgrade procedure and rationale: docs/mariadb-runbooks.md →
+  # "Upgrading the operator".
   updateStrategy:
     autoUpdateDataPlane: true
 
