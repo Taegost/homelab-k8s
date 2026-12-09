@@ -69,7 +69,17 @@ spec:
     # scenarios where a promoted replica diverges from the old primary.
     gtidStrictMode: true
     primary:
-      podIndex: 0
+      # TEMPORARY RECOVERY GUARD (Phase 0 — same plan doc as updateStrategy
+      # above). podIndex must match the ACTUAL current primary (mariadb-1)
+      # during recovery. Operator v26.3.0 gates ALL replication
+      # reconciliation on IsReplicationSwitchoverRequired() — while
+      # spec.podIndex != status current primary, replica configuration AND
+      # replica recovery are both skipped. This mismatch is also why
+      # replication stayed dead after the May 2026 switchover: git/ArgoCD
+      # held podIndex at 0 while the operator moved the status field to 1.
+      # REVERT to 0 in Phase 3 (PR C) — the spec/status match is what then
+      # lets the operator execute the switchover to the reseeded mariadb-0.
+      podIndex: 1
       # TEMPORARY RECOVERY GUARD (Phase 0 — same plan doc as updateStrategy
       # above). autoFailover is disabled while the replica is stale: a
       # failover during the primary's cert-fix restart would promote

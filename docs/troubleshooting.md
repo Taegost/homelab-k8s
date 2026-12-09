@@ -79,6 +79,20 @@ the old primary's pod (observed: switchover 2026-05-03, replication absent since
 currently running. Async + semiSync off means nothing surfaces the loss: apps only use
 the primary.
 
+Why it never self-healed: git/ArgoCD held `spec.replication.primary.podIndex` at 0
+while the operator's `status.currentPrimaryPodIndex` moved to 1 in the switchover.
+Operator v26.3.0 gates ALL replication reconciliation on
+`IsReplicationSwitchoverRequired()` — while spec.podIndex != status primary, replica
+configuration AND replica recovery are both skipped
+(`pkg/controller/replication/controller.go:142`,
+`internal/controller/mariadb_controller_replica_recovery.go:39`). The replication
+roles drift to `Unknown`, which also stops any switchover from firing — a silent
+total freeze. Check both fields whenever replication "should have" recovered after
+a switchover:
+```bash
+kubectl get mariadb mariadb -n mariadb -o jsonpath='spec={.spec.replication.primary.podIndex} status={.status.currentPrimaryPodIndex}{"\n"}'
+```
+
 **Diagnosis (trust GTIDs, not conditions):**
 ```bash
 kubectl exec -n mariadb mariadb-0 -c mariadb -- env MYSQL_PWD="$PW" mariadb -uroot \
@@ -87,9 +101,16 @@ kubectl exec -n mariadb mariadb-0 -c mariadb -- env MYSQL_PWD="$PW" mariadb -uro
 # primary's domain/server sequence (e.g. 0-11-<n>). Absent = never replicated.
 ```
 
-**Fix:** a diverged-lineage replica cannot catch up (GTID strict mode rejects replaying
-`0-11-*` over a server holding its own `0-10-*` sequence in the same domain). Reseed
-from scratch using the operator's documented replica recovery: configure
+**Fix:** a diverged-lineage replica cannot catch up when GTID strict mode rejects its
+start position or a replayed event. Rejection requires one of: (a) the start GTID is
+missing from the primary's binlog, or (b) a replayed event's sequence number is lower
+than the replica's last applied sequence in that domain. A server-ID change alone does
+NOT trigger rejection — a replica holding `0-10-334` accepts higher-sequence `0-11-*`
+events fine. In the 2026-12 incident the promotion restarted the new primary's own
+counter at `0-11-1`, below the replica's `0-10-334` — out-of-order, rejected (1236/1948).
+Confirm one of the rejection conditions via the GTID queries above (or an observed
+replication error 1236/1948) BEFORE reseeding — the reseed deletes the replica's PVC.
+Reseed from scratch using the operator's documented replica recovery: configure
 `spec.replication.replica.bootstrapFrom` (PhysicalBackup template) +
 `spec.replication.replica.recovery.enabled: true`, then delete the replica's PVC and
 pod — the broken replica reports error 1236 and the operator restores it from a fresh

@@ -50,9 +50,19 @@ effect on pod restart; feature request for in-place FLUSH SSL. No released fix.
 - mariadb-0 GTID = `0-10-334`; primary mariadb-1 = `0-11-863xxx`. **Zero `0-11-*`
   transactions ever applied on mariadb-0** → replication dead since the **May 2026**
   switchover (PrimarySwitched condition 2026-05-03). Redundancy silently absent ~7 months.
+- Why it never self-healed: git/ArgoCD held `spec.replication.primary.podIndex` at 0
+  while the operator's `status.currentPrimaryPodIndex` moved to 1 in the May switchover.
+  v26.3.0 gates ALL replication reconciliation on `IsReplicationSwitchoverRequired()`
+  (spec.podIndex != status primary): while mismatched, replica configuration AND
+  replica recovery are both skipped (pkg/controller/replication/controller.go:142,
+  internal/controller/mariadb_controller_replica_recovery.go:39). Replication roles
+  drifted to `Unknown`, so no switchover fired either — a silent total freeze.
 - `ReplicationConfigured=True` condition is stale-true from 2026-05-02.
-- Disjoint GTID lineages → manual `CHANGE REPLICATION SOURCE` catch-up would violate
-  `gtidStrictMode: true` (dual server-id sequences in domain 0). Reseed required.
+- Disjoint GTID lineages → manual `CHANGE REPLICATION SOURCE` catch-up would be
+  rejected by `gtidStrictMode: true`: mariadb-1's own counter restarted at `0-11-1`
+  after the May promotion, below mariadb-0's `0-10-334` — out-of-order in domain 0
+  (sequence numbers, not the server-ID change itself, trigger rejection). Reseed
+  required.
 
 **Danger identified:** with the update un-wedged, `triggerSwitchover` →
 `FurthestAdvancedReplica()` could promote mariadb-0 (sole candidate once replication
@@ -66,13 +76,21 @@ disabled during recovery: `updateStrategy.type: Never` (blocks rolling-update sw
 `apps/mariadb/mariadb-mariadb.yaml`:
 - add `updateStrategy: {type: "Never"}` (enum value verified in v26.3.0 types)
 - `replication.primary.autoFailover: false`
+- `replication.primary.podIndex: 0 → 1` — align spec with the actual primary.
+  Without this the operator skips replication configuration AND replica recovery
+  entirely (v26.3.0 `IsReplicationSwitchoverRequired()` gate — see Layer 2 above);
+  Phases 1–2 would be dead on arrival. Revert to 0 in Phase 3.
 Plus this plan doc and the troubleshooting.md section. NOTE: Ready stays False until
 Phase 3 restores the strategy — expected, do not "fix".
 
 ### Phase 1 — restart primary
 `kubectl delete pod -n mariadb mariadb-1` (~1–2 min outage: leantime, wordpress-dng,
-wordpress-taegost). New cert loaded → operator reconnects → replication phase configures
-mariadb-0 (may be skip-mode stale catch-up — acceptable, no promotion possible).
+wordpress-taegost). New cert loaded → operator reconnects → with podIndex now matching
+(Phase 0), the replication phase finally configures mariadb-0 as a replica of mariadb-1
+(this was blocked since May by the switchover-required gate). Expect the replica threads
+to fail with GTID strict-mode out-of-order (error 1236) — harmless: no promotion is
+possible with the guards, mariadb-0's data is garbage-to-be-deleted anyway, and the 1236
+is exactly the trigger Phase 2's recovery consumes.
 Watch: `kubectl get mariadb mariadb -n mariadb` conditions; operator logs
 `kubectl logs -n mariadb-operator deploy/mariadb-operator` for "Triggering MariaDB
 switchover" — should NOT appear. If operator still wedged after 5 min, restart operator
@@ -90,11 +108,18 @@ backup GTID → clean replica. Docs: mariadb-operator v26.3.0 `docs/replication.
 "Replica recovery".
 
 ### Phase 3 — PR C: restore normal
-Revert PR A guards (`ReplicasFirstPrimaryLast`, `autoFailover: true`). KEEP
-`recovery.enabled` + `bootstrapFrom` permanently (prevention #3). Operator completes:
-switchover to clean mariadb-0 (matches spec podIndex 0 — safe now), updates mariadb-1
-(one more brief restart), Ready=True. Verify:
-`SHOW REPLICA STATUS\G` on mariadb-0 healthy, `gtid_slave_pos` contains `0-11-*`.
+Revert PR A guards: `ReplicasFirstPrimaryLast`, `autoFailover: true`, AND
+`podIndex: 0` (the spec/status match is what lets the operator execute the
+switchover to the now-clean mariadb-0). KEEP `recovery.enabled` + `bootstrapFrom`
+permanently (prevention #3). Operator completes: switchover to clean mariadb-0,
+updates mariadb-1 (one more brief restart), Ready=True.
+
+Verification — order matters. `ConfigurePrimary` (v26.3.0 config.go:44-58) runs
+`STOP ALL SLAVES` + `RESET SLAVE ALL` and resets `gtid_slave_pos` on the promoted
+pod, so replica checks on mariadb-0 are only valid BEFORE promotion:
+1. Pre-promotion (mariadb-0, still replica): `SHOW REPLICA STATUS\G` — both
+   threads `Yes`, `Seconds_Behind_Source` ~0, `gtid_slave_pos` contains `0-11-*`.
+2. Post-switchover (mariadb-1, now the replica): same checks on mariadb-1.
 
 ### Phase 4 — U6 + Issue 83
 Execute U6 per feature plan, append verification record to `docs/mariadb-backups.md`,
