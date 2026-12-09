@@ -119,12 +119,16 @@ now-clean mariadb-0 (safe because Phase 2 reseeded it). KEEP `recovery.enabled`
 + `bootstrapFrom` permanently (prevention #3). Operator completes: switchover
 to clean mariadb-0, updates mariadb-1 (one more brief restart), Ready=True.
 
-Verification — order matters. `ConfigurePrimary` (v26.3.0 config.go:44-58) runs
-`STOP ALL SLAVES` + `RESET SLAVE ALL` and resets `gtid_slave_pos` on the promoted
-pod, so replica checks on mariadb-0 are only valid BEFORE promotion:
-1. Pre-promotion (mariadb-0, still replica): `SHOW REPLICA STATUS\G` — both
-   threads `Yes`, `Seconds_Behind_Source` ~0, `gtid_slave_pos` contains `0-11-*`.
-2. Post-switchover (mariadb-1, now the replica): same checks on mariadb-1.
+Verification — timing matters: merging PR C itself triggers the switchover (the
+reverted podIndex reintroduces the spec/status mismatch), so run check 1 at the
+end of Phase 2, BEFORE merging PR C. `ConfigurePrimary` (v26.3.0 config.go:44-58)
+runs `STOP ALL SLAVES` + `RESET SLAVE ALL` and resets `gtid_slave_pos` on the
+promoted pod, so replica checks on mariadb-0 are only valid pre-promotion:
+1. End of Phase 2, before merging PR C (mariadb-0, still replica):
+   `SHOW REPLICA STATUS\G` — both threads `Yes`, `Seconds_Behind_Source` ~0,
+   `gtid_slave_pos` contains `0-11-*`.
+2. After Phase 3 completes and Ready=True (mariadb-1, now the replica): same
+   checks on mariadb-1.
 
 ### Phase 4 — U6 + Issue 83
 Execute U6 per feature plan, append verification record to `docs/mariadb-backups.md`,

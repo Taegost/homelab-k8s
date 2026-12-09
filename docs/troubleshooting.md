@@ -106,7 +106,7 @@ start position or a replayed event. Rejection requires one of: (a) the start GTI
 missing from the primary's binlog, or (b) a replayed event's sequence number is lower
 than the replica's last applied sequence in that domain. A server-ID change alone does
 NOT trigger rejection — a replica holding `0-10-334` accepts higher-sequence `0-11-*`
-events fine. In the 2026-12 incident the promotion restarted the new primary's own
+events fine. In this cluster's May 2026 switchover the promotion restarted the new primary's own
 counter at `0-11-1`, below the replica's `0-10-334` — out-of-order, rejected (1236/1948).
 Confirm one of the rejection conditions via the GTID queries above (or an observed
 replication error 1236/1948) BEFORE reseeding — the reseed deletes the replica's PVC.
