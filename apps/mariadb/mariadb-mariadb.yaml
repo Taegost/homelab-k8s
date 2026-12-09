@@ -15,7 +15,8 @@
 # Replication: Async replication (primary + 1 replica) with GTID strict mode.
 # Pod anti-affinity ensures primary and replica land on different nodes.
 # autoFailover promotes the replica automatically if the primary becomes
-# unreachable.
+# unreachable. (TEMPORARILY false during the cert-wedge recovery — see the
+# guard comment under replication.primary below; restored in Phase 3 / PR C.)
 apiVersion: k8s.mariadb.com/v1alpha1
 kind: MariaDB
 metadata:
@@ -31,6 +32,19 @@ spec:
   # they land on different nodes. When a third node is added, consider
   # increasing to 3 for an additional read replica.
   replicas: 2
+
+  # TEMPORARY RECOVERY GUARD (Phase 0 of the cert-wedge recovery — see
+  # docs/plans/2026-12-09-001-fix-mariadb-cert-wedge-recovery-plan.md).
+  # The default (ReplicasFirstPrimaryLast) rolling-update flow wants to
+  # switchover to the replica before updating the primary. Our replica
+  # (mariadb-0) is 7 months stale (dead replication since the May 2026
+  # switchover), so a switchover would promote stale data. "Never" disables
+  # the operator-driven update path entirely until the replica is reseeded
+  # and clean. REVERT to ReplicasFirstPrimaryLast in Phase 3 (PR C).
+  # Side effect while "Never" is set: MariaDB CR stays Ready=False —
+  # expected, do not chase it.
+  updateStrategy:
+    type: Never
 
   rootPasswordSecretKeyRef:
     # Secret lives in the mariadb namespace — see sealedsecret-mariadb-root.yaml
@@ -56,9 +70,23 @@ spec:
     # scenarios where a promoted replica diverges from the old primary.
     gtidStrictMode: true
     primary:
-      podIndex: 0
-      # Automatically promote the replica if the primary is unreachable.
-      autoFailover: true
+      # TEMPORARY RECOVERY GUARD (Phase 0 — same plan doc as updateStrategy
+      # above). podIndex must match the ACTUAL current primary (mariadb-1)
+      # during recovery. Operator v26.3.0 gates ALL replication
+      # reconciliation on IsReplicationSwitchoverRequired() — while
+      # spec.podIndex != status current primary, replica configuration AND
+      # replica recovery are both skipped. This mismatch is also why
+      # replication stayed dead after the May 2026 switchover: git/ArgoCD
+      # held podIndex at 0 while the operator moved the status field to 1.
+      # REVERT to 0 in Phase 3 (PR C) — the reintroduced spec/status
+      # mismatch (spec 0 vs status 1) is what triggers the operator's
+      # switchover to the reseeded, clean mariadb-0.
+      podIndex: 1
+      # TEMPORARY RECOVERY GUARD (Phase 0 — same plan doc as updateStrategy
+      # above). autoFailover is disabled while the replica is stale: a
+      # failover during the primary's cert-fix restart would promote
+      # 7-month-old data. REVERT to true in Phase 3 (PR C).
+      autoFailover: false
       autoFailoverDelay: 0s
     replica:
       replPasswordSecretKeyRef:
