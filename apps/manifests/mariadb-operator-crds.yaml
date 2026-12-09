@@ -28,7 +28,7 @@ spec:
   source:
     repoURL: https://mariadb-operator.github.io/mariadb-operator
     chart: mariadb-operator-crds
-    targetRevision: 26.3.0
+    targetRevision: 26.10.2
   destination:
     server: https://kubernetes.default.svc
     namespace: mariadb-operator
