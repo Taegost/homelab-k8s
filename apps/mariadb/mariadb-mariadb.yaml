@@ -15,7 +15,8 @@
 # Replication: Async replication (primary + 1 replica) with GTID strict mode.
 # Pod anti-affinity ensures primary and replica land on different nodes.
 # autoFailover promotes the replica automatically if the primary becomes
-# unreachable.
+# unreachable. (TEMPORARILY false during the cert-wedge recovery — see the
+# guard comment under replication.primary below; restored in Phase 3 / PR C.)
 apiVersion: k8s.mariadb.com/v1alpha1
 kind: MariaDB
 metadata:
@@ -77,8 +78,9 @@ spec:
       # replica recovery are both skipped. This mismatch is also why
       # replication stayed dead after the May 2026 switchover: git/ArgoCD
       # held podIndex at 0 while the operator moved the status field to 1.
-      # REVERT to 0 in Phase 3 (PR C) — the spec/status match is what then
-      # lets the operator execute the switchover to the reseeded mariadb-0.
+      # REVERT to 0 in Phase 3 (PR C) — the reintroduced spec/status
+      # mismatch (spec 0 vs status 1) is what triggers the operator's
+      # switchover to the reseeded, clean mariadb-0.
       podIndex: 1
       # TEMPORARY RECOVERY GUARD (Phase 0 — same plan doc as updateStrategy
       # above). autoFailover is disabled while the replica is stale: a

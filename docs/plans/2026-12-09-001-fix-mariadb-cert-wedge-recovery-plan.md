@@ -1,8 +1,12 @@
-# Fix: MariaDB operator wedge — expired cert on primary + 7-month-stale replica
+---
+title: "fix: MariaDB operator wedge — expired cert on primary + 7-month-stale replica"
+type: fix
+date: 2026-12-09
+branch: fix/mariadb-cert-wedge-recovery
+blocks: Issue 83 acceptance (U6 post-implementation tests for PR 95), all MariaDB Backup CRs
+---
 
-**Status:** in progress (2026-12-09)
-**Branch:** fix/mariadb-cert-wedge-recovery
-**Blocks:** Issue 83 acceptance (U6 post-implementation tests for PR 95), all MariaDB Backup CRs
+# fix: MariaDB operator wedge — expired cert on primary + 7-month-stale replica
 
 ---
 
@@ -109,10 +113,11 @@ backup GTID → clean replica. Docs: mariadb-operator v26.3.0 `docs/replication.
 
 ### Phase 3 — PR C: restore normal
 Revert PR A guards: `ReplicasFirstPrimaryLast`, `autoFailover: true`, AND
-`podIndex: 0` (the spec/status match is what lets the operator execute the
-switchover to the now-clean mariadb-0). KEEP `recovery.enabled` + `bootstrapFrom`
-permanently (prevention #3). Operator completes: switchover to clean mariadb-0,
-updates mariadb-1 (one more brief restart), Ready=True.
+`podIndex: 0` — reverting reintroduces the spec/status mismatch (spec 0 vs
+status 1), which is precisely what triggers the operator's switchover to the
+now-clean mariadb-0 (safe because Phase 2 reseeded it). KEEP `recovery.enabled`
++ `bootstrapFrom` permanently (prevention #3). Operator completes: switchover
+to clean mariadb-0, updates mariadb-1 (one more brief restart), Ready=True.
 
 Verification — order matters. `ConfigurePrimary` (v26.3.0 config.go:44-58) runs
 `STOP ALL SLAVES` + `RESET SLAVE ALL` and resets `gtid_slave_pos` on the promoted
