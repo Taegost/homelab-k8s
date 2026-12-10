@@ -101,6 +101,8 @@ This is **accepted** for homelab chat data — stated explicitly here so nobody 
 
 **The `--oplog` upgrade path (documented, not implemented).** Running mongodump with `--oplog` captures the replica set's oplog window during the dump and produces a point-in-time-consistent snapshot. It is not enabled because it requires a role that can read the oplog (the `backup` builtin role) — the `librechat` app user holds `readWrite` on `LibreChat` only and deliberately gains no cluster-level privileges. When consistent snapshots start to matter, the shape is: add a **dedicated `librechat-backup` user** under `spec.users` in `apps/percona-mongodb/perconaservermongodb-mongodb.yaml` with the backup role (authSource `admin`) — never widen the app credential — point the CronJob's `DB_USER`/secret at it, and add `--oplog` to the dump plus `--oplogReplay` awareness to the restore docs. The script would need the flag added; that is a script change, so it is a deliberate upgrade, not a knob.
 
+`--oplog` also widens the dump's scope, and the script is not shaped for it: per the mongodump docs, `--oplog` requires a **full dump of a replica set member** and fails outright when the dump is limited by `--db`, `--collection`, `--dumpDbUsersAndRoles`, or `--query` — and this script's DB-scoped connection URI (the `/$DB_NAME` path segment that makes `LibreChat` the dump target) is exactly such a limiter. The upgrade therefore means switching the script from the per-database URI to a full replica-set dump — a bigger change than appending a flag — and it changes what the archive holds: admin comes with all user and role definitions (an instance-level dump always includes them), config is partially included (a fixed list of its collections; `local` is excluded entirely), and every other user database in the cluster joins `LibreChat`. The restore side must account for those extra namespaces: select with `--nsInclude`/`--nsFrom`/`--nsTo` rather than replaying the whole archive, and never replay `admin` wholesale — with `--drop`, a restore that includes admin removes the live cluster's user credentials and replaces them with the dump's. The dedicated `librechat-backup` user requirement above is unchanged, and this stays documented-only until that deliberate upgrade happens.
+
 ---
 
 ## Triggering a job manually
@@ -290,33 +292,87 @@ kubectl delete pod -n mongodb mongo-restore-test
 rm /tmp/LibreChat-YYYYMMDD-HHMMSS.archive.gz
 ```
 
-**If the drill aborts midway, drop the temp user first.** The drill user outlives a failed run and holds cluster-wide restore and read privileges; the cleanup above is the only thing that removes it. If the pod was already deleted, start it again (step 2) and run just the step-7 `dropUser` command against it before doing anything else. A leftover `LibreChat_restore` scratch database is inert; empty it the same way (step 7) when convenient.
+**If the drill aborts midway, the temp user must still be dropped — and when you are RETRYING the drill, empty the scratch database BEFORE dropping it.** The drill user outlives a failed run and holds cluster-wide restore and read privileges; the cleanup above is the only thing that removes it. If the pod was already deleted, start it again (step 2) and run the remaining cleanup commands against it.
+
+The retry order matters because the two halves of step 7 run under different credentials: the collection-drop loop authenticates as the drill user, so it fails once that user is gone. A retry into a leftover partial `LibreChat_restore` is also no longer the empty-target drill this procedure describes — without `--drop` every document whose `_id` already exists fails individually, producing a partial merge that can look complete (see the `--drop` semantics above). When retrying: re-create the pod if needed (step 2), run the step-7 collection-drop loop against `LibreChat_restore`, THEN run the step-7 `dropUser` command, then start again from step 2. When NOT retrying, drop the temp user first — the leftover `LibreChat_restore` scratch database is inert, and emptying it the same way (step 7) can wait until convenient.
 
 Optionally exercise the real-DR variant under controlled conditions: after the first (empty-scratch, no `--drop`) drill, run the step-5 `mongorestore` a second time **with `--drop`** and re-run the counts — the restore role's `dropCollection` covers that path, and it is the closest rehearsal of the real disaster below.
 
-**Real disaster recovery — restoring into the live `LibreChat` database.** This step replaces live data: **`--drop` deletes every collection in the target database before writing the archive over it.** This is the disaster step, not a drill — confirm twice that the archive is the newest **pre-incident** one (not blindly the newest file on the share) before running it. Rebuild the temporary restore-role user exactly as in drill steps 2 and 4, copy the chosen archive in as in step 3, then:
+**Real disaster recovery — restoring into the live `LibreChat` database.** This step replaces live data, but `--drop` is not a database wipe: **it drops each collection present in the ARCHIVE before restoring it — a live collection that is absent from the archive survives untouched,** so the restored result can still contain data outside the recovery point (e.g. a collection created after the dump was taken). When a true full replacement is required, the block below includes a read-only compare step that identifies those live-only collections so they can be dropped explicitly. This is the disaster step, not a drill — confirm twice that the archive is the newest **pre-incident** one (not blindly the newest file on the share) before running it. Rebuild the temporary restore-role user exactly as in drill steps 2 and 4, copy the chosen archive in as in step 3, then:
 
 ```bash
-# Restore into the REAL LibreChat database, replacing what is there.
-# Same-name restore, so no --nsFrom/--nsTo mapping. Plain archive restore —
-# deliberately NO oplog flags (--oplogReplay needs a custom anyAction role;
-# it stays a documented upgrade path only — see Snapshot consistency).
+# Real-DR restore. Structure: steps 1-2 are read-only listings that the
+# full-replacement check in step 5 needs, step 3 is the restore (gated),
+# steps 4-5 run only after an exit-0 restore, step 6 cleans up on BOTH
+# paths (success and failure).
+
+# 1. Read-only: list the namespaces the archive contains. --dryRun parses
+#    the archive metadata and imports nothing; --verbose makes it print
+#    one "found collection" line per namespace. mongorestore still
+#    connects to the cluster (it reads the server version), so the usual
+#    --host/-u/-p auth applies. mongorestore logs to stderr, hence 2>&1.
 kubectl exec -n mongodb mongo-restore-test -- mongorestore \
   --host mongodb-rs0.mongodb.svc.cluster.local:27017 \
   --authenticationDatabase admin \
   -u restore_drill -p "$DRILL_PW" \
   --gzip --archive=/tmp/restore.archive.gz \
-  --drop
+  --dryRun --verbose 2>&1 | grep 'found collection'
 
-# Verify counts on the core collections, same loop as drill step 6.
+# 2. Read-only: list the live LibreChat collections. Keep both listings
+#    from steps 1 and 2 — --drop removes only the collections the archive
+#    contains, so step 5 uses this pair to spot live-only ones.
 kubectl exec -n mongodb mongo-restore-test -- mongosh \
   --host mongodb-rs0.mongodb.svc.cluster.local:27017 \
   --authenticationDatabase admin \
   -u restore_drill -p "$DRILL_PW" \
-  LibreChat --quiet \
-  --eval '["conversations", "messages", "users"].forEach(c => print(c, db.getCollection(c).countDocuments({})));'
+  --quiet \
+  --eval 'print(db.getSiblingDB("LibreChat").getCollectionNames().sort().join("\n"))'
 
-# Drop the temp user (drill step 7) and clean up the pod.
+# 3. Restore into the REAL LibreChat database, replacing what is there.
+#    Same-name restore, so no --nsFrom/--nsTo mapping. Plain archive
+#    restore — deliberately NO oplog flags (--oplogReplay needs a custom
+#    anyAction role; it stays a documented upgrade path only — see
+#    Snapshot consistency). GATED: steps 4 and 5 only run when this
+#    exits 0.
+if kubectl exec -n mongodb mongo-restore-test -- mongorestore \
+  --host mongodb-rs0.mongodb.svc.cluster.local:27017 \
+  --authenticationDatabase admin \
+  -u restore_drill -p "$DRILL_PW" \
+  --gzip --archive=/tmp/restore.archive.gz \
+  --drop; then
+
+  # 4. Verify counts on the core collections, same loop as drill step 6 —
+  #    reachable only after the restore exited 0.
+  kubectl exec -n mongodb mongo-restore-test -- mongosh \
+    --host mongodb-rs0.mongodb.svc.cluster.local:27017 \
+    --authenticationDatabase admin \
+    -u restore_drill -p "$DRILL_PW" \
+    LibreChat --quiet \
+    --eval '["conversations", "messages", "users"].forEach(c => print(c, db.getCollection(c).countDocuments({})));'
+
+  # 5. Full-replacement check (see the --drop semantics above): compare
+  #    the live list from step 2 against the archive list from step 1.
+  #    Any collection present live but absent from the archive survived
+  #    the restore and holds data OUTSIDE the recovery point; drop each
+  #    one explicitly when a true full replacement is required:
+  #      db.getSiblingDB("LibreChat").getCollection("<live-only-name>").drop()
+  #    The restore role's dropCollection covers it (the drill's step-7
+  #    collection-drop loop uses the same privilege). A surviving side
+  #    collection may be acceptable — but that is a judgment call, and
+  #    it should be a made one, not an accident.
+
+else
+  echo "STOP: mongorestore did not exit 0 — the step-4 counts were skipped and LibreChat may be partially restored."
+  echo "Do NOT resume the Application on an unverified restore."
+  echo "Diagnose: the mongorestore output above names tool-level faults (auth, archive, connection); for pod-level faults use kubectl describe pod -n mongodb mongo-restore-test and kubectl logs -n mongodb mongo-restore-test."
+  echo "Fix the cause, then REPEAT from the archive-copy step: the cleanup below removes this attempt's drill user, so rebuild the pod and the drill user (drill steps 2 and 4), re-copy the archive (drill step 3), and run this block again."
+  echo "A restore counts as succeeded only when one has exited 0 AND the counts verified — resume the Application no earlier."
+fi
+
+# 6. Cleanup — runs on BOTH paths. The drill user holds cluster-wide
+#    restore and read privileges and must not outlive the attempt,
+#    whatever its outcome (same discipline as the drill section's abort
+#    note above).
 kubectl exec -n mongodb mongo-restore-test -- mongosh \
   --host mongodb-rs0.mongodb.svc.cluster.local:27017 \
   --authenticationDatabase admin \
