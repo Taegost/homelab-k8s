@@ -1,0 +1,157 @@
+# CronJob — librechat-db-backup
+#
+# Nightly mongodump of this app's PSMDB database (LibreChat) to the Unraid
+# Backups share. Runs the ONE shared, env-driven backup script from the
+# mongodb-backup-script ConfigMap (apps/percona-mongodb/configmap-mongodb-backup-script.yaml)
+# — the per-app environment below is the only configuration; never fork the
+# script for one app. Operator docs (schedule table, retention, restore
+# procedure, manual triggers): docs/mongodb-backups.md.
+#
+# Connects to the mongodb-rs0 headless service with
+# readPreference=secondaryPreferred (set inside the script's URI) so the
+# dump's read load lands on a replica-set secondary, not the primary. A
+# secondary stepping down mid-dump reddens the run; the next night retries.
+#
+# Deploys to the mongodb namespace (explicit below — NOT this app's
+# namespace) so the job can read the app's existing librechat-db-credentials
+# Secret there; credentials are never duplicated out of mongodb. The file
+# lives in the app dir so all of the app's manifests stay in one place.
+#
+# Runs nightly at 04:30 America/New_York. The slot is deliberately outside
+# 02:00–02:59 ET: that hour does not exist on the America/New_York
+# spring-forward night, and Kubernetes silently skips jobs scheduled inside
+# it once a year. The fleet is staggered 15 minutes apart — 04:30 is the
+# next free slot past the Postgres fleet's 04:15 window; check the schedule
+# tables in docs/postgres-backups.md and docs/mongodb-backups.md before
+# taking a new slot.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: librechat-db-backup
+  namespace: mongodb
+spec:
+  schedule: "30 4 * * *"
+  # Without timeZone a Kubernetes CronJob schedule fires in UTC — timeZone
+  # makes the ET slot above fire at ET wall-clock time. (This governs only
+  # WHEN the job fires; filename stamps follow the container's TZ env var,
+  # set below.)
+  timeZone: "America/New_York"
+  # 3/3 rather than the repo CronJob precedent's 1/1 so recent failures
+  # stay inspectable until Issue 90 adds backup-failure alerting.
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  # Forbid stops only the SCHEDULER from stacking a second run beside a live
+  # one (a fire while the previous night's Job is still wedged under the
+  # deadline is skipped). Manual runs bypass it — kubectl create job --from
+  # ignores concurrencyPolicy — so wait for any live run to finish before
+  # triggering by hand (docs/mongodb-backups.md, "Triggering a job manually").
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      # A failed run surfaces immediately; the next nightly attempt is the
+      # retry — no partial-retry ambiguity.
+      backoffLimit: 0
+
+      # Deadline lives at the Job level: CronJobSpec has NO
+      # activeDeadlineSeconds field -- placed there, server-side apply
+      # prunes it silently and the bound never exists. A hung run must not
+      # outlive the night: one stalled SMB write can block mongodump in
+      # uninterruptible I/O, and with concurrencyPolicy: Forbid a pod
+      # wedged forever would silently skip every future nightly run.
+      # 3600s is ~10x a normal dump (a measured live dump of LibreChat
+      # produces a 13,911-byte archive). The script's orphan-sweep grace
+      # (ORPHAN_GRACE_SECONDS, default 7200) is calibrated as 2x this
+      # deadline -- if you change it here, change that knob's rationale too.
+      activeDeadlineSeconds: 3600
+      template:
+        spec:
+          automountServiceAccountToken: false
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+            runAsNonRoot: true
+          restartPolicy: Never
+          containers:
+            - name: backup
+              # Pinned to exactly match the cluster's
+              # percona/percona-server-mongodb:8.0.19-7 pin in
+              # apps/percona-mongodb/perconaservermongodb-mongodb.yaml —
+              # mongodump must match the server it dumps (older tools can
+              # fail on newer wire features with no clue in the error
+              # text). Enforced by the db-version-pin-check pre-commit
+              # hook. Any cluster image bump MUST bump this tag in the
+              # same PR.
+              image: percona/percona-server-mongodb:8.0.19-7
+              # Through sh because ConfigMap volumes mount files
+              # non-executable at mode 0644.
+              command:
+                - sh
+                - /scripts/mongodb-backup.sh
+              env:
+                - name: DB_NAME
+                  value: LibreChat
+                - name: DB_USER
+                  value: librechat
+                # Filename stamps follow TZ; set so dump filenames read ET
+                # like the schedule. The percona image ships NO tzdata
+                # (verified in-image), so an IANA name would silently fail:
+                # TZ=America/New_York renders UTC wall-clock under a
+                # garbage zone name, stamping this 04:30 ET run as 09:30.
+                # This instead is a POSIX TZ string -- glibc's documented
+                # file-free TZ format, parsed WITHOUT any tzdata on disk.
+                # Decoded:
+                #   EST5EDT    standard zone EST at UTC-5, daylight zone
+                #              EDT at UTC-4
+                #   M3.2.0/2   DST starts: 2nd Sunday (w=.2) of March (m=3),
+                #              day 0=Sunday, at 02:00 local
+                #   M11.1.0/2  DST ends: 1st Sunday (w=1) of November (11),
+                #              day 0=Sunday, at 02:00 local
+                - name: TZ
+                  value: "EST5EDT,M3.2.0/2,M11.1.0/2"
+                # Key password — the script interpolates it into the backup
+                # URI's userinfo. The Secret lives in mongodb (see header).
+                - name: DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: librechat-db-credentials
+                      key: password
+              # MIN_DUMP_BYTES / MAX_BACKUPS deliberately unset — the script
+              # defaults (size floor 4096, keep 14 dumps) apply. Per-app
+              # retention is tunable later by adding MAX_BACKUPS here.
+              securityContext:
+                # UID 1001 / GID 0 = the percona image's `mongodb` user
+                # (verified in-image: uid=1001(mongodb) gid=0). Image audit
+                # verdict: drop ALL, nothing added — the job only reads the
+                # database and writes to the 0777 SMB mount (noperm/
+                # file_mode=0777 on the StorageClass), so no capability is
+                # required. No fsGroup: the SMB mount ignores ownership —
+                # fsGroup is a Longhorn-only concern.
+                runAsUser: 1001
+                runAsGroup: 0
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+              # Short nightly dumps of small databases.
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              volumeMounts:
+                - name: script
+                  mountPath: /scripts
+                  readOnly: true
+                - name: backups
+                  mountPath: /backups
+          volumes:
+            # Shared backup script
+            # (apps/percona-mongodb/configmap-mongodb-backup-script.yaml).
+            - name: script
+              configMap:
+                name: mongodb-backup-script
+            - name: backups
+              persistentVolumeClaim:
+                claimName: librechat-db-backups

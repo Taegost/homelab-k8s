@@ -98,6 +98,9 @@ A scheduled verification job that goes red when the expected backup artifact is 
 
 Read-only by doctrine: it never writes, prunes, or repairs, and mounts its target read-only so it physically cannot. A freshness window slightly longer than the production cadence tolerates one clean miss and reds on the second consecutive one. See also [Atomic Publish](#atomic-publish).
 
+### Version-Pin Lockstep
+The invariant that a backup job's database-client image tag exactly matches its engine cluster's server image pin — dump-client/server version skew breaks dumps silently (a pg_dump or mongodump older than the server major can fail every nightly dump with no alerting). A cluster image bump must bump the paired backup job tags in the same PR. Enforced at commit time by the version-pin pre-commit check, which pairs each `cronjob-*-db-backup.yaml` against its engine's cluster manifest reference (CNPG ↔ `cluster-postgres.yaml` `imageName:`, PSMDB ↔ `perconaservermongodb-mongodb.yaml` `image:`) with exact-tag equality.
+
 ## Relationships
 
 - **SealedSecrets** must decrypt (wave -3) before **Percona MongoDB Operator** or **mariadb-operator** CRDs (wave -2) read them
