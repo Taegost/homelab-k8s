@@ -496,15 +496,19 @@ data:
     # unpruned pool. Capturing a stage's output via command substitution
     # makes the assignment's exit status the substitution's (POSIX,
     # verified under dash and bash), so the sort and tail stages are each
-    # failed loudly before the rm runs. The tr stage CANNOT be captured
-    # that way: command substitution strips NUL bytes, which would destroy
-    # the very NUL-delimiting tr exists to provide -- so tr stays in the
-    # final pipe, feeding xargs directly. `xargs -r` remains load-bearing
-    # behind the empty guard (bare `xargs rm` exits non-zero on an empty
-    # list) and the tr/xargs -0 hop keeps the handoff NUL-delimited so
-    # filenames can't be mis-split. The delete keeps its own failure
-    # branch: a refused unlink is a different fault than a failed
-    # enumeration, but both must fail the job.
+    # failed loudly before the rm runs. The tr stage cannot use command
+    # substitution -- it strips NUL bytes, destroying the very
+    # NUL-delimiting tr exists to provide -- so tr writes its output to a
+    # mktemp FILE instead: redirection keeps the NULs, and the pipeline's
+    # status is then tr's alone (last command), making a failed tr as
+    # loud as the other stages. /tmp is container-local and ephemeral,
+    # the same property that lets the mongodump stderr capture above live
+    # there. `xargs -r` remains load-bearing behind the empty guard (bare
+    # `xargs rm` exits non-zero on an empty list) and the tr/xargs -0 hop
+    # keeps the handoff NUL-delimited so filenames can't be mis-split.
+    # The delete keeps its own failure branch: a refused unlink is a
+    # different fault than a failed enumeration, but both must fail the
+    # job.
     #
     # A prune failure is a housekeeping error, not a backup error -- keep
     # the published archive, exit red so it is visible.
@@ -530,10 +534,25 @@ data:
         # an empty capture into a blank line -- one NUL -- for rm to chew
         # on.
         if [ -n "$SURPLUS" ]; then
-            if ! printf '%s\n' "$SURPLUS" | tr '\n' '\0' | xargs -0 -r rm -f; then
+            # tr's NUL-delimited output is captured to a temp FILE, not a
+            # command substitution (which would strip the NULs): the file
+            # redirect leaves the pipeline status = tr's, so a failed tr
+            # is as loud as the sort/tail stages above. mktemp failure
+            # aborts via set -e, like the other mktemps. The file lives
+            # under /tmp (container-local, ephemeral) and is removed on
+            # every exit path below.
+            NUL_LIST=$(mktemp /tmp/prune.XXXXXXXXXX)
+            if ! printf '%s\n' "$SURPLUS" | tr '\n' '\0' > "$NUL_LIST"; then
+                rm -f "$NUL_LIST"
+                echo "ERROR: retention prune failed (tr stage) for $DB_NAME -- tonight's archive $FILE is KEPT; check the share and prune manually." >&2
+                exit 1
+            fi
+            if ! xargs -0 -r rm -f < "$NUL_LIST"; then
+                rm -f "$NUL_LIST"
                 echo "ERROR: retention prune failed for $DB_NAME -- tonight's archive $FILE is KEPT; check the share and prune manually." >&2
                 exit 1
             fi
+            rm -f "$NUL_LIST"
         fi
     fi
 

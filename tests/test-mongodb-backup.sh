@@ -57,7 +57,7 @@
 # Usage: ./tests/test-mongodb-backup.sh   (the pre-commit hook invokes it
 #        from the staged-index snapshot as `bash tests/test-mongodb-backup.sh`;
 #        the script is POSIX and runs the same under both)
-# Case total: 25 (one begin_case per PASS line -- keep this in step when
+# Case total: 26 (one begin_case per PASS line -- keep this in step when
 # adding or removing cases).
 # Runtime budget: well under 10 seconds on one core.
 
@@ -286,6 +286,23 @@ cat > "$STUBSF/sort" <<'EOF'
 exit 1
 EOF
 chmod 0755 "$STUBSF/sort"
+
+# tr stub for the prune tr-stage-failure case: exits 1 without
+# translating, simulating the failure class the file-capture stage check
+# exists to surface (a failing tr feeding xargs empty input used to go
+# green behind `xargs -r`'s success). Scoped to that one case via PATH,
+# exactly like the sort stub above. No delegation needed: the backup
+# script's only tr call site is the prune's newline-to-NUL translation.
+STUBTF="$WORK/bin-trfail"
+mkdir -p "$STUBTF"
+cat > "$STUBTF/tr" <<'EOF'
+#!/bin/sh
+# test stub: simulate a failed tr inside the prune pipeline -- the stage
+# whose failure a shared-pipe handoff to xargs used to swallow (empty
+# input, `xargs -r` exits 0, "Backup OK" with an unpruned pool).
+exit 1
+EOF
+chmod 0755 "$STUBTF/tr"
 
 # Temp-name collision probe for the overlap case: evaluates the extracted
 # script's DUMP_TMP assignment TWICE within one shell process. $$ is
@@ -974,6 +991,35 @@ rc=0; invoke "$LOG" || rc=$?
 STUBPATH="$STUBBIN"
 a_rc 1 "$rc" "sort-stage failure surfaces"
 a_grep "retention prune failed (sort stage)" "$LOG" "sort-stage prune-failure message"
+a_grep "KEPT" "$LOG" "kept-dump notice"
+a_no_grep "Backup OK" "$LOG" "unpruned pool must not report success"
+a_eq 21 "$(count_dumps)" "tonight's dump + all 20 seeded archives still present"
+a_eq 0 "$(count_tmp)" "hidden temp count"
+today=$(TZ=UTC date +%Y%m%d)
+newest=$(ls -1 "$DD" | grep '\.archive\.gz$' | sort | tail -n 1)
+case "$newest" in
+    "$CFG_DB-$today-"??????.archive.gz) ;;
+    *) a_fail "tonight's archive missing or misnamed; newest is: $newest" ;;
+esac
+end_case
+
+# --- Case 26: prune tr-stage failure surfaces and deletes nothing --------------
+
+begin_case "prune tr-stage failure exits 1 and keeps tonight's dump and the whole backlog"
+reset_cfg
+fresh_dir "c26"
+# Same fixture shape as case 25 (20 seeded + tonight's = 21). The stubbed
+# tr fails the prune's LAST stage before xargs: before the file-capture
+# stage check, a failing tr fed xargs empty input, `xargs -r` exited 0,
+# and the job printed "Backup OK" with an unpruned pool -- the exact
+# masking the sort/tail file captures above already close off for their
+# stages.
+seed_archives 20
+STUBPATH="$STUBBIN:$STUBTF"
+rc=0; invoke "$LOG" || rc=$?
+STUBPATH="$STUBBIN"
+a_rc 1 "$rc" "tr-stage failure surfaces"
+a_grep "retention prune failed (tr stage)" "$LOG" "tr-stage prune-failure message"
 a_grep "KEPT" "$LOG" "kept-dump notice"
 a_no_grep "Backup OK" "$LOG" "unpruned pool must not report success"
 a_eq 21 "$(count_dumps)" "tonight's dump + all 20 seeded archives still present"
