@@ -171,8 +171,8 @@ fi
 #     together as one suite.
 #     All six test exactly what is being committed: EVERY harness runs
 #     against an INDEX SNAPSHOT — the files they touch (all six
-#     harnesses, both check scripts, all four backup-script
-#     ConfigMaps, and both cluster reference manifests) are materialized from the index into a temp dir
+#     harnesses, both check scripts, and all four backup-script
+#     ConfigMaps) are materialized from the index into a temp dir
 #     preserving the repo's relative layout, with a working-tree cp
 #     fallback only for files absent from the index (untracked), and the
 #     harnesses run from there: REPO_ROOT derives from $(dirname "$0")/..,
@@ -197,8 +197,6 @@ if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^
     apps/sealed-secrets-key-backup/configmap-sealed-secrets-key-export.yaml \
     apps/mariadb/configmap-mariadb-backup-verify-script.yaml \
     apps/percona-mongodb/configmap-mongodb-backup-script.yaml \
-    apps/postgres/cluster-postgres.yaml \
-    apps/percona-mongodb/perconaservermongodb-mongodb.yaml \
     tests/test-cronjob-schedule-check.sh \
     tests/test-mariadb-backup-verify.sh \
     tests/test-mongodb-backup.sh \

@@ -9,8 +9,9 @@
 # the echoed URI, prune-failure-keeps-dump, orphan sweep, in-flight temp
 # uniqueness under PID-1 overlap, and the mongodump argv contract --
 # previously had no re-runnable proof. This harness is that proof. It is
-# NOT yet wired into .githooks/pre-commit -- the hook wiring is plan unit
-# U5; until it lands, run this file directly.
+# wired into .githooks/pre-commit item 15: staging the mongo backup
+# ConfigMap, this file, or any sibling harness re-runs the whole suite
+# against the staged-index snapshot.
 #
 # DESIGN (mirrors tests/test-db-backup.sh):
 #   - Self-contained POSIX sh (runs under dash and bash): no cluster, no
@@ -53,9 +54,9 @@
 #     no case depends on the host timezone or the wall clock, and no case
 #     ever sleeps.
 #
-# Usage: ./tests/test-mongodb-backup.sh   (U5 will invoke it from the
-#        pre-commit hook as `bash tests/test-mongodb-backup.sh`; the
-#        script is POSIX and runs the same under both)
+# Usage: ./tests/test-mongodb-backup.sh   (the pre-commit hook invokes it
+#        from the staged-index snapshot as `bash tests/test-mongodb-backup.sh`;
+#        the script is POSIX and runs the same under both)
 # Case total: 22 (one begin_case per PASS line -- keep this in step when
 # adding or removing cases).
 # Runtime budget: well under 10 seconds on one core.

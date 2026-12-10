@@ -36,8 +36,9 @@ spec:
   # WHEN the job fires; filename stamps follow the container's TZ env var,
   # set below.)
   timeZone: "America/New_York"
-  # 3/3 rather than the repo CronJob precedent's 1/1 so recent failures
-  # stay inspectable until Issue 90 adds backup-failure alerting.
+  # 3/3 matches the backup-fleet standard (every db-backup CronJob in the
+  # repo runs 3/3) so recent failures stay inspectable until Issue 90 adds
+  # backup-failure alerting.
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   # Forbid stops only the SCHEDULER from stacking a second run beside a live
