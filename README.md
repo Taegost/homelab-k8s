@@ -101,7 +101,10 @@ for the schedule, retention, and restore procedure.
 A shared [MongoDB](https://www.mongodb.com/) 8 cluster (managed by [Percona
 Operator for MongoDB](https://docs.percona.com/percona-operator-for-mongodb/))
 is available for apps that need a document database. See
-[docs/mongodb-runbooks.md](docs/mongodb-runbooks.md).
+[docs/mongodb-runbooks.md](docs/mongodb-runbooks.md) for the workflow. Each
+MongoDB application database is backed up nightly to the Unraid `Backups`
+share — see [docs/mongodb-backups.md](docs/mongodb-backups.md) for the
+schedule, retention, and restore procedure.
 
 > **CPU requirement:** MongoDB 8.x requires `x86-64-v3` CPU microarchitecture
 > level (AVX, AVX2, etc.). All Kubernetes node VMs must expose `x86-64-v3` (or
@@ -136,6 +139,7 @@ homelab-k8s/
 │   ├── postgres-backups.md       # Nightly pg_dump backups: schedule, retention, restore procedure
 │   ├── postgres-runbooks.md      # Day-two Postgres operations and migration workflow
 │   ├── mariadb-backups.md        # Nightly MariaDB Backup CR dumps: schedule, retention, restore procedure
+│   ├── mongodb-backups.md        # Nightly mongodump backups: schedule, retention, restore procedure
 │   ├── disaster-recovery.md      # What to do if you rebuild the cluster|
 │   ├── storage.md                # Documentation about storage decisions
 │   └── troubleshooting.md        # Common troubleshooting scenarios and issues we've come across

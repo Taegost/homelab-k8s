@@ -113,7 +113,24 @@ ArgoCD recreates the MariaDB databases, users, and grants declaratively (the `Da
 
 **The Application suspension is mandatory for the entire restore and verify — resume only after the restored database has passed the database-level checks in step 3** (the app-level smoke test is the final check and runs after the resume, per step 4). As with the Postgres restore, ArgoCD self-heals scaled-down workloads on its next sync: a resync mid-import scales the app back up and lets it write into half-imported data, and scaling it back down races the next sync — it would also revert the Backup CR suspend patch, un-suspending the nightly dump into an empty database.
 
-### Step 7 — Verify
+### Step 7 — Restore the MongoDB databases
+
+ArgoCD recreates the MongoDB users declaratively (`spec.users` in `apps/percona-mongodb/perconaservermongodb-mongodb.yaml` plus the per-app credentials secrets), but their data comes from the nightly mongodump archives on the per-app backup PVCs. In a rebuilt cluster those PVCs re-attach to the same folders on the Unraid `Backups` share, so the pre-incident archives are exactly where the new cluster expects them. Restore the MongoDB applications — LibreChat is the only one today — before the final verification below.
+
+**The backup schedule keeps firing through the rebuild.** It is a CronJob on the kube scheduler, independent of ArgoCD — suspending Applications does not pause it. Suspend the `librechat-db-backup` CronJob at Step 7 entry, before any restore work: once ArgoCD has recreated the app's database empty (MongoDB creates databases implicitly on first use), that night's dump of the EMPTY database lands as the newest `LibreChat-*.archive.gz` and displaces the newest pre-incident archive. Keep the schedule suspended until the real restore completes — the Application resume in step 4 re-arms it.
+
+Per app, in order:
+
+1. Suspend the app's Application in ArgoCD (mandatory for the entire restore and verify — see the note below the list), scale the app's Deployment(s) to 0 in the app's namespace (`kubectl scale deployment --all -n <app-namespace> --replicas=0`), and patch its backup CronJob suspended (`kubectl patch cronjob librechat-db-backup -n mongodb -p '{"spec":{"suspend":true}}'`). The patch sticks only because the Application is suspended — the CronJob manifest lives in the app's directory, so ArgoCD would otherwise self-heal it back to the committed `suspend: false`.
+2. Restore the newest **pre-incident** archive per the restore procedure in [`docs/mongodb-backups.md`](mongodb-backups.md) — not blindly the newest file, which after the rebuild can be a dump of the empty database (archive filenames are ET-stamped; match a timestamp to the incident date). If retention has already pruned every archive that predates the incident, no recovery point is left — the only survivors are dumps of the rebuilt, empty database. The restore runs as `clusterAdmin` into the recreated database **with `--drop`** (without it, duplicate-`_id` documents fail per-document and a partial merge can look complete — see the `--drop` semantics in [`docs/mongodb-backups.md`](mongodb-backups.md)).
+3. Verify the restored database directly — in a cluster loss there may be no source left to compare against:
+   - `countDocuments()` on the core collections (`conversations`, `messages`, `users`) against a pre-incident baseline, if one was recorded — expect small drift for collections written mid-dump (mongodump has no single-snapshot guarantee) and for writes after the dump was taken.
+   - An app-level smoke test after resuming the Application (step 4) — log in, load a chat history.
+4. Resume the suspended Application. Its next sync restores committed state: the Deployments come back up, and the backup CronJob suspend patch reverts — the nightly backup re-arms. One action lifts both holds.
+
+**The Application suspension is mandatory for the entire restore and verify — resume only after the restored database has passed the database-level checks in step 3** (the app-level smoke test is the final check and runs after the resume, per step 4). As with the Postgres and MariaDB restores, ArgoCD self-heals scaled-down workloads on its next sync: a resync mid-import scales the app back up and lets it write into half-imported data, and scaling it back down races the next sync — it would also revert the backup CronJob suspend patch, un-suspending the nightly dump into an empty database.
+
+### Step 8 — Verify
 
 Check that all applications reach `Synced` / `Healthy` status in the ArgoCD UI. If any application fails to sync due to a `SealedSecret` decryption error, the most likely cause is that the private key restore in Step 3 did not complete correctly. Re-check the controller logs:
 
