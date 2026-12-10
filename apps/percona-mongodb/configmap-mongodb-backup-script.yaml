@@ -1,0 +1,510 @@
+# ConfigMap -- mongodb-backup-script
+#
+# The ONE shared backup script for every nightly mongodump CronJob in the
+# mongodb namespace (PSMDB engine; first consumer: LibreChat). Each job
+# mounts this ConfigMap at /scripts and runs `sh /scripts/mongodb-backup.sh`
+# -- through `sh` because ConfigMap volumes mount files non-executable at
+# mode 0644.
+#
+# The CronJob manifests live beside their app's other manifests at
+# apps/<app>/cronjob-<app>-db-backup.yaml (first consumer:
+# apps/librechat/cronjob-librechat-db-backup.yaml). The script is
+# deliberately app-agnostic: per-job environment variables (DB_NAME,
+# MAX_BACKUPS, ...) are the only knobs. Never fork this script for one app.
+#
+# The backup job's image tag is pinned in lockstep with the PSMDB cluster
+# image (apps/percona-mongodb/perconaservermongodb-mongodb.yaml) --
+# enforced by the db-version-pin-check pre-commit hook -- because a
+# mongodump older than the server it dumps can fail on newer wire
+# features with no clue in the error text.
+#
+# Operator documentation (schedules, retention, restore procedure, manual
+# triggers, new-app steps) lives in docs/mongodb-backups.md.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mongodb-backup-script
+  namespace: mongodb
+data:
+  mongodb-backup.sh: |
+    #!/bin/sh
+    # mongodb-backup.sh -- nightly mongodump backup for ONE PSMDB app database.
+    #
+    # Shared by every mongodump backup CronJob in the mongodb namespace
+    # (first consumer: apps/librechat/cronjob-librechat-db-backup.yaml). Each
+    # job mounts this ConfigMap at /scripts and invokes
+    # `sh /scripts/mongodb-backup.sh` -- via sh because ConfigMap volumes
+    # mount files 0644 (non-executable). Configuration is 100% environment:
+    #
+    #   DB_NAME            required -- the database to dump; also names the
+    #                      dump subfolder and anchors every glob inside it
+    #   DB_USER            required -- the database user (URI userinfo)
+    #   DB_PASSWORD        required -- via secretKeyRef from the app's
+    #                      <app>-db-credentials Secret (key password);
+    #                      alphanumeric-only (see the credentials section)
+    #   MONGO_HOST         host:port to dump from (default
+    #                      mongodb-rs0.mongodb.svc.cluster.local:27017, the
+    #                      replica-set headless service)
+    #   MIN_DUMP_BYTES     size floor; a smaller archive is deleted and the
+    #                      job fails (default 4096). Positive integer, no
+    #                      leading zeros -- validated like MAX_BACKUPS
+    #   MAX_BACKUPS        newest archives to keep per database (default 14)
+    #   ORPHAN_GRACE_SECONDS  orphan-sweep grace in seconds (default 7200):
+    #                      hidden temps older than this are culled as
+    #                      stranded; anything younger is kept (see the
+    #                      orphan sweep section)
+    #   BACKUP_DIR         output directory (default /backups -- the job's
+    #                      PVC); artifacts land in $BACKUP_DIR/$DB_NAME
+    #   TZ                 filename timestamp zone -- the script sets none
+    #                      and relies on the caller. The percona image ships
+    #                      NO tzdata: an IANA name (TZ=America/New_York)
+    #                      silently renders UTC wall-clock under a garbage
+    #                      zone name, stamping 04:30 ET runs as 09:30. The
+    #                      CronJobs therefore set a POSIX TZ string
+    #                      (TZ=EST5EDT,M3.2.0/2,M11.1.0/2) -- the glibc
+    #                      format that parses WITHOUT tzdata -- so stamps
+    #                      read ET like the schedule table.
+    #
+    # Failure semantics: every failure EXIT deletes the in-flight dump temp
+    # before exiting non-zero -- a green job always means a plausible
+    # archive exists. Pod KILLS (deadline fire, OOM, eviction, node loss)
+    # run no trap and strand only the hidden dump temp; the orphan sweep at
+    # the top of the next run reclaims it. The mongodump stderr capture
+    # never touches the share at all (container-local /tmp -- see the
+    # redaction section), so a kill cannot strand the unredacted URI
+    # anywhere durable. The archive becomes visible to retention and
+    # restore only via the atomic publish after the integrity and size
+    # checks; a prune failure keeps the published archive and fails the
+    # job. Operator docs: docs/mongodb-backups.md.
+
+    set -eu
+
+    # --- Configuration ---------------------------------------------------------
+
+    # Without DB_NAME there is nothing to dump -- and worse, an empty name
+    # would collapse the dump folder onto $BACKUP_DIR itself and produce a
+    # prune glob able to match other databases' files. Die here instead.
+    if [ -z "${DB_NAME:-}" ]; then
+        echo "ERROR: DB_NAME is not set -- each backup job must name its database." >&2
+        exit 1
+    fi
+
+    # DB_NAME feeds mkdir -p $BACKUP_DIR/$DB_NAME, every retention/sweep
+    # glob, and the URI userinfo + path segment. Reject anything outside
+    # identifier characters so a stray '/', glob metacharacter, or URI
+    # delimiter cannot rescope the dump path or mis-split the URI into a
+    # misleading auth failure.
+    case "$DB_NAME" in
+        *[!A-Za-z0-9_-]*)
+            echo "ERROR: DB_NAME contains characters outside A-Za-z0-9_- (got: '$DB_NAME') -- it names the dump folder, the retention globs, and the backup URI; use an identifier-style name." >&2
+            exit 1
+            ;;
+    esac
+
+    # DB_USER is the URI userinfo (mongodb://$DB_USER:...@host). Same guard
+    # class as DB_NAME: a ':' or '@' here would be mis-split by mongodump's
+    # URI parser into a cryptic auth failure naming the wrong principal.
+    if [ -z "${DB_USER:-}" ]; then
+        echo "ERROR: DB_USER is not set -- each backup job must name its database user." >&2
+        exit 1
+    fi
+    case "$DB_USER" in
+        *[!A-Za-z0-9_-]*)
+            echo "ERROR: DB_USER contains characters outside A-Za-z0-9_- (got: '$DB_USER') -- it is interpolated into the mongodump URI userinfo; use an identifier-style name." >&2
+            exit 1
+            ;;
+    esac
+
+    BACKUP_DIR="${BACKUP_DIR:-/backups}"
+    MONGO_HOST="${MONGO_HOST:-mongodb-rs0.mongodb.svc.cluster.local:27017}"
+
+    # ${VAR:-default} treats unset AND empty the same, so a CronJob can set
+    # MIN_DUMP_BYTES: "" and still get the fleet default (4096 -- calibrated
+    # against a measured live dump of LibreChat at 13,911 B; ~3.4x headroom,
+    # see docs/mongodb-backups.md).
+    MIN_DUMP_BYTES="${MIN_DUMP_BYTES:-4096}"
+
+    # Numeric knobs must be positive integers with no leading zeros. Zero in
+    # any spelling (0, 00, 010...) corrupts POSIX shell arithmetic: dash
+    # reads leading-zero literals as octal, so $((00 + 1)) is 1 and
+    # $((010 + 1)) is 9 -- a leading-zero retention value can make the
+    # prune delete EVERY archive (tonight's included) on a green job, and a
+    # leading-zero floor silently passes or reddens every dump. See
+    # docs/solutions/logic-errors/posix-shell-arithmetic-leading-zero-guard.md.
+    # Reject the whole class, loudly, before anything runs.
+    case "$MIN_DUMP_BYTES" in
+        ''|*[!0-9]*|0*)
+            echo "ERROR: MIN_DUMP_BYTES must be a positive integer (got: '$MIN_DUMP_BYTES')." >&2
+            exit 1
+            ;;
+    esac
+
+    MAX_BACKUPS="${MAX_BACKUPS:-14}"
+
+    # Same class-rejecting guard: MAX_BACKUPS feeds the prune arithmetic
+    # (`tail -n +$((MAX_BACKUPS + 1))`) directly, where a leading-zero
+    # value either silently deletes the entire backup history (00) or
+    # aborts with a cryptic dash "Illegal number" that also deletes the
+    # finished archive via the EXIT trap.
+    case "$MAX_BACKUPS" in
+        ''|*[!0-9]*|0*)
+            echo "ERROR: MAX_BACKUPS must be a positive integer (got: '$MAX_BACKUPS')." >&2
+            exit 1
+            ;;
+    esac
+
+    ORPHAN_GRACE_SECONDS="${ORPHAN_GRACE_SECONDS:-7200}"
+
+    # Orphan-sweep grace: a hidden temp older than this many seconds is
+    # culled as stranded; anything younger is kept (see the sweep section
+    # below). Default 7200 -- twice the CronJobs' activeDeadlineSeconds
+    # (3600) -- so a run that finished on time never has a temp at the
+    # gate; a Job wedged past its deadline is the residual risk the
+    # heuristic accepts. Same guard as the other two numbers: a
+    # non-numeric or zero/leading-zero value would corrupt the age
+    # comparison inside its if-condition, where set -e does not fire --
+    # the sweep would silently cull nothing (verified under dash).
+    case "$ORPHAN_GRACE_SECONDS" in
+        ''|*[!0-9]*|0*)
+            echo "ERROR: ORPHAN_GRACE_SECONDS must be a positive integer (got: '$ORPHAN_GRACE_SECONDS')." >&2
+            exit 1
+            ;;
+    esac
+
+    # --- Dump folder -------------------------------------------------------------
+
+    # Everything this script creates or globs lives INSIDE
+    # $BACKUP_DIR/$DB_NAME: the published archive, the hidden in-flight
+    # temp, the retention listing, and the orphan sweep. Scoping by folder
+    # keeps one database's housekeeping unable to see another's even if
+    # two jobs ever share a PVC. A mkdir -p failure (share unmounted, SMB
+    # down) aborts here via set -e -- before any credential is read.
+    DUMP_DIR="$BACKUP_DIR/$DB_NAME"
+    mkdir -p "$DUMP_DIR"
+
+    # --- Orphan sweep ------------------------------------------------------------
+
+    # SIGKILL (OOM kill, eviction, node loss, deadline fire on a wedged SMB
+    # write) gives the shell no chance to run the EXIT trap, so the killed
+    # run's hidden mktemp file is stranded in the dump folder forever:
+    # retention never matches it (leading dot, no .archive.gz suffix) and
+    # nothing else reclaims it. This sweep reclaims those orphans on every
+    # run. It sits BEFORE the credentials check because it is pure
+    # housekeeping that must never depend on database connectivity, and
+    # before mktemp creates this run's own temp -- so the sweep can never
+    # touch its own in-flight file. Pattern reference:
+    # docs/solutions/best-practices/exit-trap-sigkill-age-grace-startup-sweep.md
+    #
+    # Scope: the dump folder, hidden temps matching .<DB_NAME>.* ONLY. The
+    # folder is already per-database, but the name gate stays explicit
+    # (mirroring the PG sibling) so the sweep can never touch another
+    # database's temps or any published *.archive.gz, even if two jobs
+    # ever share a folder.
+    #
+    # Single gate: age >= ORPHAN_GRACE_SECONDS -> cull (rm -f, logged);
+    # anything younger is kept. Age past grace is a heuristic of
+    # stranding, not proof the writer is dead -- a Job wedged in
+    # uninterruptible SMB I/O can outlive its activeDeadlineSeconds,
+    # which is exactly why the default grace is 2x that deadline.
+    #
+    # Fail-safe by design: a listing or stat failure (SMB hiccup) skips or
+    # stops the sweep with a WARN and the backup continues -- housekeeping
+    # must never block a backup, and nothing is deleted on uncertainty. A
+    # refused unlink is logged and the temp is left for the next run.
+    NOW_S=$(date +%s)
+    CULLED=0
+    KEPT=0
+    if SWEEP_LISTING=$(ls -1a "$DUMP_DIR"); then
+        for CAND in $SWEEP_LISTING; do
+            # Name gate: this database's hidden temps only (see section
+            # comment). Everything else in the listing is skipped. mktemp
+            # names are alphanumeric, so the unquoted word split and the
+            # case pattern are both safe.
+            case "$CAND" in
+                ."$DB_NAME".*) ;;
+                *) continue ;;
+            esac
+            # A listed temp can vanish mid-sweep (its own run published it
+            # between listing and stat). Same response as an SMB error:
+            # stop the sweep, leave whatever remains for the next run.
+            if ! CAND_MT=$(stat -c '%Y' "$DUMP_DIR/$CAND"); then
+                echo "WARN: orphan sweep stopped for $DB_NAME -- cannot stat $DUMP_DIR/$CAND; remaining temps left in place." >&2
+                break
+            fi
+            # A future mtime (clock skew) yields a negative age, which is
+            # never >= grace: the safe side of the comparison -- kept.
+            CAND_AGE=$((NOW_S - CAND_MT))
+            if [ "$CAND_AGE" -ge "$ORPHAN_GRACE_SECONDS" ]; then
+                if rm -f "$DUMP_DIR/$CAND"; then
+                    echo "Orphan sweep: culled stranded temp $DUMP_DIR/$CAND (age ${CAND_AGE}s >= grace ${ORPHAN_GRACE_SECONDS}s)"
+                    CULLED=$((CULLED + 1))
+                else
+                    echo "WARN: orphan sweep could not remove $DUMP_DIR/$CAND -- left in place, will retry next run." >&2
+                    KEPT=$((KEPT + 1))
+                fi
+            else
+                # Under grace: presumptively a live run's temp -- kept,
+                # but still counted as active in the summary line.
+                KEPT=$((KEPT + 1))
+            fi
+        done
+        echo "Orphan sweep ($DB_NAME): culled=$CULLED orphaned temp(s), kept=$KEPT active"
+    else
+        echo "WARN: orphan sweep skipped for $DB_NAME -- cannot list $DUMP_DIR; backup continues, stranded temps (if any) stay for a later run." >&2
+    fi
+
+    # --- Credentials ---------------------------------------------------------------
+
+    # DB_PASSWORD arrives via secretKeyRef from the app's
+    # <app>-db-credentials Secret (namespace mongodb, key password).
+    # mongodump has no PGPASSWORD-style env var, so the script builds the
+    # connection URI itself -- which makes the password's content
+    # load-bearing:
+    #
+    # 1. Empty check FIRST: an empty value means the sealed secret was
+    #    never filled in (or the secretKeyRef points at nothing). Fail
+    #    fast with a plain message instead of a cryptic 2am auth failure
+    #    (mirrors the PG sibling's missing-or-empty guard).
+    # 2. Alphanumeric-only allowlist (A-Za-z0-9) second. The URI grammar
+    #    reserves @ : / ? # [ ] % & = plus whitespace; any of those in a
+    #    password mis-splits the URI into a misleading auth failure (or a
+    #    percent-escape parse error). The allowlist closes every one of
+    #    those classes at once. The stderr redaction below no longer
+    #    depends on the charset (constant structural pattern), so this
+    #    guard exists purely for URI-construction safety. Rotation rule
+    #    for backup users: alphanumeric-only -- see docs/mongodb-backups.md.
+    if [ -z "${DB_PASSWORD:-}" ]; then
+        echo "ERROR: DB_PASSWORD is missing or empty -- check the job's secretKeyRef points at the app's <app>-db-credentials Secret (namespace mongodb, key password)." >&2
+        exit 1
+    fi
+    case "$DB_PASSWORD" in
+        *[!A-Za-z0-9]*)
+            echo "ERROR: DB_PASSWORD contains characters outside A-Za-z0-9 -- the backup URI cannot carry them safely; rotate the password to alphanumeric-only per the credential rules in docs/mongodb-backups.md." >&2
+            exit 1
+            ;;
+    esac
+
+    # --- Dump ----------------------------------------------------------------------
+
+    # mongodump has no PGPASSWORD-style env var, so credentials travel
+    # inside the URI on the command line. Consequences, both accepted and
+    # documented rather than chased:
+    #
+    # ps visibility: the full URI (password included) is readable from the
+    # process table for the dump's duration. This is the SAME exposure
+    # class the PG fleet already accepts with its PGPASSWORD environment
+    # variable (equally readable from /proc) -- an accepted trade-off, not
+    # an oversight.
+    #
+    # The /$DB_NAME PATH SEGMENT is the dump target and is REQUIRED:
+    # authSource only selects the database that authenticates the user,
+    # not the one dumped. Without the path segment mongodump attempts
+    # EVERY database the user can read -- under single-database grants the
+    # run reddens on a database it cannot read; under broader grants it
+    # would silently dump unintended databases.
+    #
+    # readPreference=secondaryPreferred keeps the dump's read load off the
+    # primary. A secondary stepping down mid-dump (e.g. an operator
+    # rolling restart) kills the cursor and reddens the run -- accepted;
+    # the next night retries (docs/mongodb-backups.md: avoid scheduling
+    # cluster upgrades inside the backup window).
+    URI="mongodb://$DB_USER:$DB_PASSWORD@$MONGO_HOST/$DB_NAME?authSource=$DB_NAME&readPreference=secondaryPreferred"
+
+    # Per-invocation in-flight path: mktemp generates a hidden, unique name
+    # per run inside the dump folder. Hidden (leading dot) so it never
+    # matches the "${DB_NAME}-*.archive.gz" retention glob and is never a
+    # restore candidate; unique so two overlapping runs cannot share one
+    # file. Uniqueness is NOT cosmetic: in the pod, `sh` runs as PID 1, so
+    # a $$-based name would be identical in EVERY run -- and
+    # concurrencyPolicy cannot block a hand-created Job (kubectl create
+    # job --from), so a manual run beside the nightly one would interleave
+    # two mongodump writes into a single file and publish a corrupt
+    # archive whose byte count still passes the floor. mktemp creates the
+    # file 0600; the publish step below chmods 0644. A kill signal the
+    # shell cannot trap (SIGKILL) strands only this disposable file; the
+    # orphan sweep at the top of the next run reclaims it. mktemp failure
+    # (unwritable folder) aborts via set -e -- nothing was created, so
+    # there is nothing to clean up.
+    DUMP_TMP=$(mktemp "$DUMP_DIR/.${DB_NAME}.XXXXXXXXXX")
+
+    # Initialized empty so the EXIT trap can reference it safely under
+    # set -u even on paths that run before the capture file exists.
+    ERR_CAP=
+
+    # Failure-path cleanup: any non-zero exit from here on -- mongodump
+    # failing, gzip -t failing, undersized output -- fires this trap,
+    # removes the in-flight temp, and lets the shell keep the original
+    # exit code. After the atomic mv publishes the archive, a later
+    # failure (prune error) must NOT remove tonight's verified recovery
+    # point -- the [ -f "$DUMP_TMP" ] guard is false post-publish, so the
+    # trap no-ops. A surviving $ERR_CAP is deleted here but NEVER emitted:
+    # the synchronous redaction below is the only emitter, so nothing can
+    # print unredacted content from a trap.
+    on_exit() {
+        rc=$?
+        if [ -n "$ERR_CAP" ] && [ -f "$ERR_CAP" ]; then
+            rm -f "$ERR_CAP" || :
+        fi
+        if [ "$rc" -ne 0 ] && [ -f "$DUMP_TMP" ]; then
+            rm -f "$DUMP_TMP" || :
+            echo "ERROR: backup failed (rc=$rc) -- removed partial dump $DUMP_TMP" >&2
+        fi
+    }
+    trap on_exit EXIT
+
+    # mongodump echoes the FULL URI -- password included -- into stderr on
+    # every connect failure (verified live against the pinned image), so
+    # retained pod logs must never see raw stderr. It is captured to this
+    # file, redacted, and only then re-emitted (see below).
+    #
+    # The capture is created under /tmp and NEVER under $BACKUP_DIR. The
+    # cleanup path is trap-based, and SIGKILL (deadline fire, OOM,
+    # eviction) runs no trap -- a capture file on the SMB share would
+    # strand the UNREDACTED URI-with-password on the NAS forever (the
+    # orphan sweep only matches dump-shaped temps and would never reclaim
+    # it). /tmp dies with the container, which makes "the password is
+    # never retained" structural rather than accidental.
+    ERR_CAP=$(mktemp /tmp/mongodb-backup-stderr.XXXXXXXXXX)
+
+    # Run the dump. stdout (mongodump's progress lines) goes straight to
+    # the pod log; stderr goes to the capture file. The `|| MRC=$?` form
+    # (instead of letting set -e abort) is what preserves the exit code
+    # EXACTLY: piping stderr through sed here would mask mongodump's rc
+    # behind sed's -- the pipe-masking bug the capture-to-file design
+    # exists to avoid.
+    MRC=0
+    mongodump --uri="$URI" --gzip --archive="$DUMP_TMP" 2>"$ERR_CAP" || MRC=$?
+
+    # Redact, re-emit, discard -- ALWAYS before acting on the rc, so no
+    # failure path can print the password unredacted. The sed expression
+    # is a CONSTANT structural pattern: it interpolates nothing from the
+    # environment, so no password content (empty, metacharacter, or
+    # @-containing) can crash or silently bypass it. It masks the password
+    # segment of any scheme://user:pass@host URI while keeping username
+    # and host legible for diagnosis; exact for the guarded alphanumeric
+    # fleet, best-effort (mask truncates at the first '@') for
+    # guard-violating values. If sed itself somehow fails, the content is
+    # DISCARDED, never emitted unredacted -- losing diagnostics beats
+    # leaking the password.
+    if [ -s "$ERR_CAP" ]; then
+        sed -E 's#(://)([^:@/]+):([^@/]*)@#\1\2:***@#g' "$ERR_CAP" >&2 || :
+    fi
+    rm -f "$ERR_CAP" || :
+    ERR_CAP=
+
+    # Act on mongodump's exit code -- preserved verbatim by the capture
+    # form above. A red job here means the dump did not complete; the
+    # EXIT trap already removed the in-flight temp.
+    if [ "$MRC" -ne 0 ]; then
+        echo "ERROR: mongodump for $DB_NAME failed (rc=$MRC) -- no archive published." >&2
+        exit "$MRC"
+    fi
+
+    # --- Verify and publish ----------------------------------------------------------
+
+    # gzip -t walks the whole gzip stream and fails on any corruption.
+    # Unlike pg_dump's custom format, a mongodump --gzip archive carries
+    # no internal self-verification that mongorestore would refuse loudly
+    # -- the gzip layer is the only structural check available before
+    # publish, so a truncated or corrupt stream is caught HERE, not
+    # during a 2am restore.
+    if ! gzip -t "$DUMP_TMP"; then
+        echo "ERROR: gzip integrity check failed on the dump stream for $DB_NAME -- removed, failing." >&2
+        exit 1
+    fi
+
+    # Size floor: a "successful" dump that is suspiciously small (auth
+    # landed on an empty database, chat history wiped) must not enter the
+    # restore pool. Fail loud, naming the floor AND the actual size.
+    # Calibrated against a measured live dump of LibreChat (13,911 B) --
+    # the default 4096 leaves ~3.4x headroom; docs/mongodb-backups.md
+    # records the basis.
+    FILE_SIZE=$(wc -c < "$DUMP_TMP")
+    if [ "$FILE_SIZE" -lt "$MIN_DUMP_BYTES" ]; then
+        rm -f "$DUMP_TMP"
+        echo "ERROR: dump for $DB_NAME is $FILE_SIZE bytes -- below the MIN_DUMP_BYTES floor ($MIN_DUMP_BYTES); removed, failing." >&2
+        exit 1
+    fi
+
+    # Filename stamps come from `date`, which follows TZ. The script never
+    # sets a timezone -- it RELIES on the caller's TZ (see the header
+    # block: the image ships no tzdata, so the CronJobs set a POSIX TZ
+    # string; an IANA TZ=America/New_York would silently render UTC stamps
+    # five hours off the schedule table). Seconds precision keeps the
+    # stamp fixed-width so lexical order IS chronological for the prune,
+    # and keeps two runs finishing within the same minute from atomically
+    # overwriting each other -- seconds precision is free; a silently
+    # vanished recovery point is not.
+    FILE="$DUMP_DIR/${DB_NAME}-$(date +%Y%m%d-%H%M%S).archive.gz"
+
+    # Restore the browse mode (mktemp created 0600), then the atomic
+    # promotion: rename(2) within the same directory. Until this line the
+    # restore pool has never seen the file; after it, the file is
+    # complete, gzip-verified, and size-verified. No window exists where
+    # a *.archive.gz name holds a partial write.
+    chmod 0644 "$DUMP_TMP"
+    mv "$DUMP_TMP" "$FILE"
+
+    # --- Prune -----------------------------------------------------------------------
+
+    # Keep only the newest MAX_BACKUPS archives for THIS database. The
+    # dump folder is already per-database ($BACKUP_DIR/$DB_NAME), but the
+    # glob is still anchored on "${DB_NAME}-*" so only this database's
+    # published archives are ever matched or deleted.
+    #
+    # The LISTING is captured separately from the DELETE so a failed
+    # enumeration cannot masquerade as an empty backlog. In the old
+    # one-pipeline form, a failing `ls` (SMB hiccup mid-walk) was hidden
+    # by 2>/dev/null, the rest of the pipeline saw empty input, `xargs -r`
+    # exited 0, and the job printed "Backup OK" with retention never
+    # having run. A failed listing is a loud red job, and there is no
+    # stderr redirect: the underlying ls error text belongs in the job
+    # log next to this message. A no-match listing cannot happen here --
+    # tonight's archive was already published above under set -e, so the
+    # glob always matches at least that one file.
+    #
+    # Why lexical sort works: the stamp is fixed-width and zero-padded
+    # (YYYYMMDD-HHMMSS), so descending lexical order IS newest-first.
+    # `tail -n +$((MAX_BACKUPS + 1))` then yields exactly the surplus to
+    # delete. `xargs -r` remains load-bearing behind the (defensive) empty
+    # guard -- bare `xargs rm` exits non-zero on an empty list -- and the
+    # tr/xargs -0 hop keeps the handoff NUL-delimited so filenames can't
+    # be mis-split. The delete keeps its own failure branch: a refused
+    # unlink is a different fault than a failed enumeration, but both
+    # must fail the job.
+    #
+    # A prune failure is a housekeeping error, not a backup error -- keep
+    # the published archive, exit red so it is visible.
+    LISTING=$(ls -1 "$DUMP_DIR"/"$DB_NAME"-*.archive.gz) || {
+        echo "ERROR: cannot list $DUMP_DIR for retention ($DB_NAME) -- tonight's archive $FILE is KEPT; check the share and prune manually." >&2
+        exit 1
+    }
+    # The empty guard is defensive: with tonight's archive always present
+    # it is unreachable, but an empty LISTING must never reach the
+    # pipeline as a blank line for rm to chew on.
+    if [ -n "$LISTING" ]; then
+        if ! printf '%s\n' "$LISTING" |
+            sort -r |
+            tail -n +"$((MAX_BACKUPS + 1))" |
+            tr '\n' '\0' |
+            xargs -0 -r rm -f
+        then
+            echo "ERROR: retention prune failed for $DB_NAME -- tonight's archive $FILE is KEPT; check the share and prune manually." >&2
+            exit 1
+        fi
+    fi
+
+    # --- Done ------------------------------------------------------------------------
+
+    # Retained count AFTER the prune (includes tonight's archive) for the
+    # summary. Same separation as the prune listing above: a failed
+    # enumeration must not be quietly reported as retained=0 on an
+    # otherwise green job. Re-listed after the prune -- LISTING above was
+    # the pre-prune snapshot.
+    LISTING=$(ls -1 "$DUMP_DIR"/"$DB_NAME"-*.archive.gz) || {
+        echo "ERROR: cannot list $DUMP_DIR for retention ($DB_NAME) -- tonight's archive $FILE is KEPT; check the share and prune manually." >&2
+        exit 1
+    }
+    RETAINED=$(printf '%s\n' "$LISTING" | wc -l)
+
+    echo "Backup OK: db=$DB_NAME file=$FILE size=${FILE_SIZE}B retained=$RETAINED"
