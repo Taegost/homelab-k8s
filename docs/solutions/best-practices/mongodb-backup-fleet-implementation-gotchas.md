@@ -27,12 +27,12 @@ tags:
 
 ## Context
 
-Work for issue 99 (branch `feat/mongodb-nightly-mongodump-backups`, verification PASS; live-cluster verification pending merge) delivered the repo's third nightly logical-backup fleet: nightly `mongodump` of LibreChat's database, built as one shared env-driven script (`apps/percona-mongodb/configmap-mongodb-backup-script.yaml`) plus per-app CronJobs (first consumer: `apps/librechat/cronjob-librechat-db-backup.yaml`), with a behavior harness (`tests/test-mongodb-backup.sh`, 22 cases) and a generalized pre-commit version-pin check (`.claude/skills/homelab-validate/scripts/db-version-pin-check.sh`, 17-case harness in `tests/test-db-version-pin-check.sh`).
+Work for issue 99 (branch `feat/mongodb-nightly-mongodump-backups`, verification PASS; live-cluster verification pending merge) delivered the repo's third nightly logical-backup fleet: nightly `mongodump` of LibreChat's database, built as one shared env-driven script (`apps/percona-mongodb/configmap-mongodb-backup-script.yaml`) plus per-app CronJobs (first consumer: `apps/librechat/cronjob-librechat-db-backup.yaml`), with a behavior harness (`tests/test-mongodb-backup.sh`, 25 cases) and a generalized pre-commit version-pin check (`.claude/skills/homelab-validate/scripts/db-version-pin-check.sh`, 17-case harness in `tests/test-db-version-pin-check.sh`).
 
 The fleet-level design — the single-script pattern, atomic publish, structural stderr redaction, the DST dead-hour rule — is deliberately NOT repeated here. It is documented in [the MongoDB nightly logical backup pattern](../conventions/mongodb-nightly-logical-backup-pattern.md), and the operator procedure in `docs/mongodb-backups.md`. This doc records the four implementation-level learnings from the same work that those docs only name in passing or do not cover at all, because each of them generalizes far beyond this fleet:
 
 1. **Two timezone layers with different accepted formats** — `spec.timeZone` takes an IANA name; the container `TZ` env on a tzdata-less image must be a POSIX TZ string, and the IANA form fails silently there.
-2. **The per-engine version-pin check generalization** — how `postgres-version-pin-check.sh` became `db-version-pin-check.sh`, and the design rules (closed engine registry, exact-tag equality, digest rejection, pairwise mode) that any future engine addition must follow.
+2. **The per-engine version-pin check generalization** — how the Postgres-scoped pin check became the engine-aware `db-version-pin-check.sh`, and the design rules (closed engine registry, exact-tag equality, digest rejection, pairwise mode) that any future engine addition must follow.
 3. **Test-stub payloads for size-floor-guarded artifacts must be incompressible** — gzip of `/dev/zero` collapses below the floor and fails tests for reasons unrelated to the behavior under test.
 4. **The POSIX `case`-glob guard idioms** the script uses for every untrusted env input, and the failure class each one closes.
 
@@ -70,7 +70,7 @@ Generalization: on ANY image, decide the two layers separately. IANA names belon
 
 The repo rule: every backup job's dump-client image tag must EXACTLY equal its own engine's cluster image pin — not same-major, exactly equal. Rationale (from PR 92 review / Issue 90): a dump client older than the server major can fail on newer wire features with no clue in the error text, so a half-applied bump — cluster updated, one CronJob left behind — breaks every nightly dump for that app with zero alerting until a restore is attempted.
 
-The check was generalized from Postgres-only (`postgres-version-pin-check.sh`) to per-engine (`db-version-pin-check.sh`) in the same change that added the MongoDB fleet, so the second engine could not ship on prose alone. The design rules, all in that one script:
+The check was generalized from a Postgres-only pin to per-engine (`db-version-pin-check.sh`) in the same change that added the MongoDB fleet, so the second engine could not ship on prose alone. The design rules, all in that one script:
 
 - **Classification by image prefix, pairing within the engine only.** `percona/percona-server-mongodb*` images pair against the PSMDB cluster manifest's `spec.image` (`apps/percona-mongodb/perconaservermongodb-mongodb.yaml`); `ghcr.io/cloudnative-pg/*` and bare/registry-path `postgres` images pair against the CNPG cluster's `spec.imageName` (`apps/postgres/cluster-postgres.yaml`). A mongo job is never measured against the postgres pin or vice versa.
 - **The engine registry is a CLOSED set.** An unrecognized image prefix on a `cronjob-*-db-backup.yaml` container FAILs with an "unknown engine" error instead of being skipped — the check must never be extendable by accident, so a new engine's backup jobs cannot ship without explicitly teaching the check the pairing. Adding an engine touches four spots, all in the one file: a branch in the Python `classify_engine`, entries in `ENGINE_LABELS`/`ENGINE_REFS`, a role in the bash materialization loop, and the reference-field read (`imageName` vs `image`).
@@ -103,14 +103,14 @@ Every untrusted env input in the backup script is validated by a POSIX `case` gl
 
 ```sh
 case "$MAX_BACKUPS" in
-    ''|*[!0-9]*|0*)
-        echo "ERROR: MAX_BACKUPS must be a positive integer (got: '$MAX_BACKUPS')." >&2
+    ''|*[!0-9]*|0*|??????????*)
+        echo "ERROR: MAX_BACKUPS must be a positive integer of at most 9 digits (got: '$MAX_BACKUPS')." >&2
         exit 1
         ;;
 esac
 ```
 
-The single pattern rejects three classes at once: empty (`''`), non-numeric (`*[!0-9]*`), and leading-zero (`0*`). The leading-zero class exists because dash reads leading-zero literals as octal — `$((010 + 1))` is 9 — so a `00`-style retention value can corrupt the prune arithmetic (deleting the entire backup history on a green job) or abort with a cryptic "Illegal number" that also deletes tonight's archive via the EXIT trap. The deep mechanics have their own doc: [the POSIX shell arithmetic leading-zero guard](../logic-errors/posix-shell-arithmetic-leading-zero-guard.md) — this section records the idiom shape the fleet applies. One subtlety verified under dash: a non-numeric value that reaches arithmetic inside an `if` condition does NOT trip `set -e` — the guard must run before anything feeds the number into arithmetic, or the failure is silent.
+The single pattern rejects four classes at once: empty (`''`), non-numeric (`*[!0-9]*`), leading-zero (`0*`), and overflow-length (`??????????*` — any value of 10+ digits). The leading-zero class exists because dash reads leading-zero literals as octal — `$((010 + 1))` is 9 — so a `00`-style retention value can corrupt the prune arithmetic (deleting the entire backup history on a green job). The overflow class exists because dash SILENTLY wraps a 19-digit literal (`$((9999999999999999999 + 1))` → `-9223372036854775808`), handing the prune's `tail -n +N` a garbage N that can select the entire pool for deletion, while the same operand in an `[ -lt/-ge ]` comparison aborts with a cryptic "Illegal number" instead. The 9-digit cap keeps every accepted value under 1e9, so `$((MAX_BACKUPS + 1))` can never wrap POSIX integer arithmetic. The deep mechanics have their own doc: [the POSIX shell arithmetic leading-zero guard](../logic-errors/posix-shell-arithmetic-leading-zero-guard.md) — this section records the idiom shape the fleet applies. One subtlety verified under dash: a non-numeric value that reaches arithmetic inside an `if` condition does NOT trip `set -e` — the guard must run before anything feeds the number into arithmetic, or the failure is silent.
 
 **Path/URI identifiers** (`DB_NAME`, `DB_USER`):
 
@@ -152,9 +152,9 @@ Alphanumeric-only allowlist — reject, never escape. The URI grammar reserves `
 The three guard shapes as actually shipped (excerpted from `apps/percona-mongodb/configmap-mongodb-backup-script.yaml`):
 
 ```sh
-# Numeric: rejects empty, non-numeric, AND leading-zero (octal) in one glob
+# Numeric: rejects empty, non-numeric, leading-zero (octal), AND overflow-length in one glob
 case "$MIN_DUMP_BYTES" in
-    ''|*[!0-9]*|0*) echo "ERROR: ..." >&2; exit 1 ;;
+    ''|*[!0-9]*|0*|??????????*) echo "ERROR: ..." >&2; exit 1 ;;
 esac
 
 # Identifier: DB_NAME / DB_USER (path segments, globs, URI userinfo)
@@ -211,7 +211,7 @@ def classify_engine(img):
 - `apps/percona-mongodb/configmap-mongodb-backup-script.yaml` — the shipped script; every guard idiom and the redaction pattern quoted above
 - `apps/librechat/cronjob-librechat-db-backup.yaml` — the two-TZ-layer manifests in shipped form (IANA `timeZone` + POSIX `TZ`, with the decoded string in comments)
 - `.claude/skills/homelab-validate/scripts/db-version-pin-check.sh` — the generalized per-engine check (closed registry, pairwise mode, three-source file set)
-- `tests/test-mongodb-backup.sh` (22 cases) and `tests/test-db-version-pin-check.sh` (17 cases) — the behavior harnesses
+- `tests/test-mongodb-backup.sh` (25 cases) and `tests/test-db-version-pin-check.sh` (17 cases) — the behavior harnesses
 - `docs/solutions/logic-errors/posix-shell-arithmetic-leading-zero-guard.md` — the arithmetic mechanics behind the `0*` guard class
 - `docs/solutions/best-practices/exit-trap-sigkill-age-grace-startup-sweep.md` — the EXIT-trap/SIGKILL-sweep pattern behind the publish pipeline, and the staged-index extraction discipline the harnesses follow
 - `docs/solutions/tooling-decisions/pre-commit-validation-suite.md` — where checks #14 (version pin) and #15 (test suite) sit in the hook
