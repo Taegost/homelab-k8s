@@ -5,12 +5,11 @@ last_refreshed: 2026-12-10
 category: conventions
 module: mongodb
 problem_type: convention
-component: backup
+component: background_job
 severity: high
 applies_when:
   - "Adding a backup for a new app with a PSMDB (Percona Server for MongoDB) database"
   - "Writing or modifying the shared mongodump backup script or its credential handling"
-  - "Handling database credentials in backup tooling that builds a connection URI"
   - "Scheduling CronJobs in America/New_York near the 2 AM hour"
   - "Bumping the PSMDB cluster image version"
   - "Choosing integrity checks or consistency claims for mongodump archives"
@@ -120,5 +119,6 @@ mongodb://$DB_USER:$DB_PASSWORD@$MONGO_HOST/$DB_NAME?authSource=$DB_NAME&readPre
 - `docs/solutions/conventions/mariadb-nightly-logical-backup-pattern.md` — the MariaDB sibling (operator Backup CRs + verify layer — the other shape a fleet can take)
 - `docs/solutions/logic-errors/posix-shell-arithmetic-leading-zero-guard.md` — the numeric-guard class on `MAX_BACKUPS`/`MIN_DUMP_BYTES`/`ORPHAN_GRACE_SECONDS`
 - `docs/solutions/best-practices/exit-trap-sigkill-age-grace-startup-sweep.md` — the trap-plus-startup-sweep pattern behind the publish/stranded-temp semantics
+- `docs/solutions/best-practices/mongodb-backup-fleet-implementation-gotchas.md` — the implementation-depth complement: POSIX-vs-IANA TZ formats, the per-engine version-pin check's design rules, incompressible harness stub payloads, the guard idioms
 - `docs/mongodb-runbooks.md` — user provisioning and credential rotation (alphanumeric-only) for backup-covered users
 - `docs/plans/2026-12-09-002-feat-mongodb-nightly-mongodump-backups-plan.md` — the plan and full decision log (KTD1–KTD8)

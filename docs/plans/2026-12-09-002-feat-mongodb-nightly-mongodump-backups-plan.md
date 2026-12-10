@@ -3,6 +3,7 @@ title: "feat: Nightly mongodump backups for PSMDB app databases (LibreChat)"
 type: feat
 date: 2026-12-09
 issue: 99
+status: completed
 ---
 
 # feat: Nightly mongodump backups for PSMDB app databases (LibreChat)
