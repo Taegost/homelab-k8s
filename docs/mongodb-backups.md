@@ -17,7 +17,7 @@ This is the third backup fleet, and the second instance of the single-layer Cron
   - **`Forbid` governs scheduled fires only.** A manually created Job (`kubectl create job --from=cronjob/...`) bypasses `concurrencyPolicy` entirely and CAN overlap the nightly run; use the suspend-then-trigger procedure in **Triggering a job manually** when a manual run must not overlap.
 - **Connection target:** the replica-set headless service `mongodb-rs0.mongodb.svc.cluster.local:27017` with `readPreference=secondaryPreferred` (set inside the script's URI), so the dump's read load lands on a replica-set secondary rather than the primary.
 - **Secondary stepdown reddens the run.** A secondary stepping down mid-dump (e.g. an operator rolling restart, a node drain) kills the dump cursor and the job fails red — accepted; the next night retries. RPO consequence in [Recovery expectations](#recovery-expectations). Avoid scheduling cluster upgrades or disruptive maintenance inside the backup window (see [Upgrading](#upgrading-version-pin-rule)).
-- **Output:** `mongodump --gzip --archive` written to a timestamped `<db>-YYYYMMDD-HHMMSS.archive.gz` file. Seconds precision keeps the stamp fixed-width so lexical filename order is chronological (which the retention prune relies on), and keeps two runs finishing in the same minute from atomically overwriting each other.
+- **Output:** `mongodump --gzip --archive` written to a timestamped `<db>-YYYYMMDD-HHMMSS.archive.gz` file. Seconds precision keeps the stamp fixed-width so lexical filename order is chronological (which the retention prune relies on), and narrows the collision window between two runs finishing close together down to same-second finishes — an explicitly accepted residual risk, not an impossibility claim.
 - **`gzip -t` is the only integrity check.** Unlike `pg_dump`'s custom format, a mongodump gzip archive carries no internal self-verification that `mongorestore` would refuse loudly — the gzip stream check at publish time is the only structural proof available before the file enters the restore pool.
 - **Atomic publish:** the dump never exists under its final `.archive.gz` name until it is complete and verified. Each run writes to a hidden temp path that `mktemp` generates from the `.<db>.XXXXXXXXXX` template in the dump directory — unique per run (the script runs as container PID 1, so a `$$`-based name would collide in every run), and the leading dot keeps it out of both the `<db>-*.archive.gz` retention glob and restore browsing. The script runs `gzip -t` against the temp, checks the size floor, fixes the mode to 0644, then promotes it with a single rename within the same directory. A truncated file can therefore never sit under an `.archive.gz` name, and a kill signal the shell cannot trap (SIGKILL from OOM, eviction, or the deadline fire) strands only the invisible temp — the restore pool never sees a partial dump.
 - **Storage:** one `smb-backups` PVC per app (`apps/<app>/persistentvolumeclaim-<app>-db-backups.yaml`, also `namespace: mongodb`), dynamically provisioned onto the Unraid `Backups` share. The PVC name is permanent API surface — see [Unraid layout](#unraid-layout).
@@ -99,7 +99,7 @@ Configuration is 100% environment; the script never changes per app.
 
 This is **accepted** for homelab chat data — stated explicitly here so nobody inherits the Postgres doc's snapshot-consistency claims when reasoning about restore verification. Verify restores per-collection (see the restore procedure) rather than expecting exact cross-collection referential parity at a single instant.
 
-**The `--oplog` upgrade path (documented, not implemented).** Running mongodump with `--oplog` captures the replica set's oplog window during the dump and produces a point-in-time-consistent snapshot. It is not enabled because it requires a role that can read the oplog (the `backup` builtin role) — the `librechat` app user holds `readWrite` on `LibreChat` only and deliberately gains no cluster-level privileges. When consistent snapshots start to matter, the shape is: add a **dedicated `librechat-backup` user** under `spec.users` in `apps/percona-mongodb/perconaservermongodb-mongodb.yaml` with the backup role (authSource `admin`) — never widen the app credential — point the CronJob's `DB_USER`/secret at it, and add `--oplog` to the dump plus `--oplogRecovery` awareness to the restore docs. The script would need the flag added; that is a script change, so it is a deliberate upgrade, not a knob.
+**The `--oplog` upgrade path (documented, not implemented).** Running mongodump with `--oplog` captures the replica set's oplog window during the dump and produces a point-in-time-consistent snapshot. It is not enabled because it requires a role that can read the oplog (the `backup` builtin role) — the `librechat` app user holds `readWrite` on `LibreChat` only and deliberately gains no cluster-level privileges. When consistent snapshots start to matter, the shape is: add a **dedicated `librechat-backup` user** under `spec.users` in `apps/percona-mongodb/perconaservermongodb-mongodb.yaml` with the backup role (authSource `admin`) — never widen the app credential — point the CronJob's `DB_USER`/secret at it, and add `--oplog` to the dump plus `--oplogReplay` awareness to the restore docs. The script would need the flag added; that is a script change, so it is a deliberate upgrade, not a knob.
 
 ---
 
@@ -117,7 +117,7 @@ kubectl logs -n mongodb -l job-name=librechat-db-backup-manual -f
 
 A successful run prints a summary line: `Backup OK: db=LibreChat file=... size=...B retained=...`.
 
-**Manual runs are NOT serialized against the nightly run.** `concurrencyPolicy: Forbid` governs scheduled fires only — a Job created by hand bypasses it entirely, so triggering inside the 04:30 ET window can stack a second `mongodump` beside a live one (two overlapping writes cannot corrupt each other — the per-run `mktemp` names are unique — but they race the share and each other's prune). When exclusivity matters, run the full sequence below: suspend, wait out any active run, trigger under the fixed name `librechat-db-backup-manual`, wait for terminal state, check the result, re-arm, then clean up. The fixed name is deliberate — the cleanup steps keep it reusable run after run. Every destructive step (3, 7, 8) is wrapped in a shell guard that only acts on a terminal Job — a pasted block still runs line by line, but a failed check makes each guard print STOP and skip its action, so no destructive command can fire on an unverified Job. Read each STOP line as a hard stop.
+**Manual runs are NOT serialized against the nightly run.** `concurrencyPolicy: Forbid` governs scheduled fires only — a Job created by hand bypasses it entirely, so triggering inside the 04:30 ET window can stack a second `mongodump` beside a live one (two overlapping writes cannot corrupt each other — the per-run `mktemp` names are unique — but they race the share and each other's prune). When exclusivity matters, run the full sequence below: suspend, wait out any active run, trigger under the fixed name `librechat-db-backup-manual`, wait for terminal state, check the result, re-arm, then clean up. The fixed name is deliberate — the cleanup steps keep it reusable run after run. Every destructive step (3, 7, 8) is wrapped in a shell guard — step 3 acts on any terminal Job, while steps 7 and 8 act only on a COMPLETE one: a Failed Job is never unsuspended or deleted by this procedure, it stops you and asks for investigation — a pasted block still runs line by line, but a failed check makes each guard print STOP and skip its action. Read each STOP line as a hard stop.
 
 ```bash
 # 1. Suspend the CronJob so the nightly trigger cannot fire mid-procedure.
@@ -165,21 +165,26 @@ kubectl wait -n mongodb --for=condition=complete --timeout=3900s job/librechat-d
 kubectl logs -n mongodb -l job-name=librechat-db-backup-manual
 
 # 7. Re-arm the nightly schedule — explicitly gated on the Job being
-#    TERMINAL (Complete or Failed) so a pasted block cannot unsuspend past
-#    a failed gate. (A Failed Job passes here too — but only AFTER you
-#    investigated it per step 5's gate.)
+#    COMPLETE, not merely terminal. A Failed job must not be re-armed past:
+#    the CronJob stays suspended (a suspended CronJob fires nothing, so a
+#    broken job cannot silently stack onto tonight's run) until someone has
+#    looked at the failure.
 CONDS=$(kubectl get job librechat-db-backup-manual -n mongodb -o jsonpath='{.status.conditions[*].type}')
 case "$CONDS" in
-    *Complete*|*Failed*) kubectl patch cronjob librechat-db-backup -n mongodb -p '{"spec":{"suspend":false}}' ;;
+    *Complete*) kubectl patch cronjob librechat-db-backup -n mongodb -p '{"spec":{"suspend":false}}' ;;
+    *Failed*) echo "STOP: job Failed — do not unsuspend or delete. Investigate first: kubectl logs job/librechat-db-backup-manual -n mongodb" ;;
     *) echo "STOP: job not terminal (conditions: '${CONDS:-none}') — CronJob left suspended; investigate." ;;
 esac
 
-# 8. Delete the manual Job so the name is reusable next time — same
-#    terminal-condition guard as step 3. The published archive lives
-#    on the SMB share and is not affected by deleting the Job object.
+# 8. Delete the manual Job so the name is reusable next time — gated on
+#    COMPLETE for the same reason as step 7: a Failed Job is kept for
+#    investigation (its logs live on the Job object; deleting the Job
+#    deletes them). The published archive lives on the SMB share and is
+#    not affected by deleting the Job object.
 CONDS=$(kubectl get job librechat-db-backup-manual -n mongodb -o jsonpath='{.status.conditions[*].type}')
 case "$CONDS" in
-    *Complete*|*Failed*) kubectl delete job librechat-db-backup-manual -n mongodb ;;
+    *Complete*) kubectl delete job librechat-db-backup-manual -n mongodb ;;
+    *Failed*) echo "STOP: job Failed — keep the Job for investigation: kubectl logs job/librechat-db-backup-manual -n mongodb" ;;
     *) echo "STOP: librechat-db-backup-manual not confirmed terminal (conditions: '${CONDS:-none}') — leave the Job in place and investigate." ;;
 esac
 ```
@@ -192,7 +197,11 @@ Don't forget the final unsuspend: a suspended CronJob fires nothing, silently, e
 
 Archives restore with `mongorestore --gzip --archive`. Always restore into a **scratch database** first — never over the live database — verify, and only then decide what happens next.
 
-**Restores run as `clusterAdmin`, not the app user.** The app user (`readWrite` on its own database) cannot create or write a scratch database, so drills run as the cluster admin: user `clusterAdmin`, password from secret `mongodb-users` key `MONGODB_CLUSTER_ADMIN_PASSWORD` (namespace `mongodb`), `authSource=admin` — the same access pattern as the replica-set checks in [mongodb-runbooks.md](mongodb-runbooks.md).
+**Restores run as a temporary user holding the built-in `restore` role — created per drill, dropped after.** Neither standing credential works: the app user (`readWrite` on its own database) cannot create or write a differently named scratch database, and `clusterAdmin` — the obvious next guess — manages cluster operations, not data: it holds no `insert`/`createCollection`/`find` on a fresh database, so both the restore and the count verification would fail.
+
+The `restore` role is mongorestore's documented minimum. Per the MongoDB 8.0 docs (Built-In Roles → Backup and Restoration Roles), it "provides the necessary privileges to restore data from backups if the data does not include `system.profile` collection data and you run mongorestore without the `--oplogReplay` option" — both true for this fleet's archives. Its collection-level actions include `insert`, `createCollection`, `createIndex`, and `dropCollection` (which is why the `--drop` path works), but it grants **no `find` on data collections** — read-back is deliberately excluded — so the count verification runs under `readAnyDatabase` alongside it. Both roles are granted on the `admin` database because that is what the creating principal can grant: granting a role scoped to another database requires `grantRole` on that database, and the PSMDB `userAdmin` user holds it only on `admin`. The temp user is created from the `userAdmin` credentials — secret `mongodb-users`, keys `MONGODB_USER_ADMIN_USER` / `MONGODB_USER_ADMIN_PASSWORD` (namespace `mongodb`), the same access pattern as the replica-set checks in [mongodb-runbooks.md](mongodb-runbooks.md) — and dropped again in the cleanup step.
+
+**All commands authenticate with `--host` + `-u` + `-p` — no hand-built connection URIs.** A pasted-together `mongodb://user:pass@host` URI mis-splits on any URI-reserved character in the password (`@ : / ? #` and friends), producing a misleading auth failure naming the wrong cause; the flag form cannot be mis-parsed. Passwords still pass through the command line, so the ps-visibility acceptance in the credential rules above applies equally here.
 
 **Copy the archive to `/tmp` before restoring.** Read the archive from the mounted share (or `kubectl cp` it into the restore pod) into the pod's container-local `/tmp` first, then point `--archive=` at the copy: mongorestore holds the archive open for the whole restore, and reading it directly off the SMB share lets tonight's retention prune (or any manual prune) delete or disturb the open file mid-read. The Postgres fleet's restore doc follows the same rule.
 
@@ -211,10 +220,11 @@ Worked example — restoring the latest `LibreChat` archive into a scratch datab
 #    via the guarded manual-trigger sequence above.
 
 # 2. Start a restore pod with the pinned backup image (same lockstep tag as
-#    the cluster — see Upgrading). ADMINPW is resolved on the workstation and
-#    interpolated into the commands below; it is never written into the pod
-#    spec or committed.
-ADMINPW=$(kubectl get secret mongodb-users -n mongodb -o jsonpath='{.data.MONGODB_CLUSTER_ADMIN_PASSWORD}' | base64 -d)
+#    the cluster — see Upgrading). Credentials are resolved on the
+#    workstation and interpolated into the commands below; they are never
+#    written into the pod spec or committed.
+USERADMIN_USER=$(kubectl get secret mongodb-users -n mongodb -o jsonpath='{.data.MONGODB_USER_ADMIN_USER}' | base64 -d)
+USERADMIN_PW=$(kubectl get secret mongodb-users -n mongodb -o jsonpath='{.data.MONGODB_USER_ADMIN_PASSWORD}' | base64 -d)
 kubectl run mongo-restore-test -n mongodb \
   --image=percona/percona-server-mongodb:8.0.19-7 --restart=Never -- sleep infinity
 kubectl wait -n mongodb --for=condition=Ready pod/mongo-restore-test --timeout=60s
@@ -222,34 +232,101 @@ kubectl wait -n mongodb --for=condition=Ready pod/mongo-restore-test --timeout=6
 # 3. Copy the archive in — /tmp first, never restore straight off the share.
 kubectl cp /tmp/LibreChat-YYYYMMDD-HHMMSS.archive.gz mongodb/mongo-restore-test:/tmp/restore.archive.gz
 
-# 4. Restore into the scratch database. The URI has NO path segment (the
-#    --nsFrom/--nsTo mapping directs the restore); authSource=admin is the
-#    clusterAdmin user's authentication database.
+# 4. Create the temporary drill user, dropped again in step 7. Two roles,
+#    each earning its place (see the privilege notes above): restore covers
+#    mongorestore itself — insert/createCollection/createIndex/
+#    dropCollection (the --drop path) on non-system collections — but
+#    deliberately grants NO find on data collections; readAnyDatabase
+#    covers the count verification. A duplicate-user error here means a
+#    previous drill aborted before its cleanup: drop the leftover first
+#    (see the abort note below the block).
+DRILL_PW=$(openssl rand -hex 16)
+kubectl exec -n mongodb mongo-restore-test -- mongosh \
+  --host mongodb-rs0.mongodb.svc.cluster.local:27017 \
+  --authenticationDatabase admin \
+  -u "$USERADMIN_USER" -p "$USERADMIN_PW" \
+  --quiet \
+  --eval "db.getSiblingDB('admin').runCommand({ createUser: 'restore_drill', pwd: '$DRILL_PW', roles: [ { role: 'restore', db: 'admin' }, { role: 'readAnyDatabase', db: 'admin' } ] })"
+
+# 5. Restore into the scratch database. Every connection in this procedure
+#    uses --host + -u + -p, never a hand-built mongodb:// URI. The
+#    --nsFrom/--nsTo mapping directs the restore (no URI path segment).
 kubectl exec -n mongodb mongo-restore-test -- mongorestore \
-  --uri="mongodb://clusterAdmin:${ADMINPW}@mongodb-rs0.mongodb.svc.cluster.local:27017/?authSource=admin" \
+  --host mongodb-rs0.mongodb.svc.cluster.local:27017 \
+  --authenticationDatabase admin \
+  -u restore_drill -p "$DRILL_PW" \
   --gzip --archive=/tmp/restore.archive.gz \
   --nsFrom='LibreChat.*' --nsTo='LibreChat_restore.*'
 
-# 5. Sanity-check: countDocuments() on the core collections, restored vs live.
-#    Expect small drift: collections written mid-dump (per-collection
+# 6. Sanity-check: countDocuments() on the core collections, restored vs
+#    live. Expect small drift: collections written mid-dump (per-collection
 #    consistency, above) and documents written after the dump was taken.
 for DB in LibreChat_restore LibreChat; do
   kubectl exec -n mongodb mongo-restore-test -- \
-    mongosh "mongodb://clusterAdmin:${ADMINPW}@mongodb-rs0.mongodb.svc.cluster.local:27017/${DB}?authSource=admin" --quiet \
+    mongosh --host mongodb-rs0.mongodb.svc.cluster.local:27017 \
+    --authenticationDatabase admin \
+    -u restore_drill -p "$DRILL_PW" \
+    "$DB" --quiet \
     --eval '["conversations", "messages", "users"].forEach(c => print(c, db.getCollection(c).countDocuments({})));'
 done
 
-# 6. Drop the scratch database and clean up.
-kubectl exec -n mongodb mongo-restore-test -- \
-  mongosh "mongodb://clusterAdmin:${ADMINPW}@mongodb-rs0.mongodb.svc.cluster.local:27017/?authSource=admin" --quiet \
-  --eval 'db.getSiblingDB("LibreChat_restore").dropDatabase()'
+# 7. Cleanup: empty the scratch database, then drop the temp user. The
+#    restore role drops COLLECTIONS, not databases (dropDatabase is not in
+#    the role) — dropping every collection empties the database and it
+#    disappears from listings. The user drop needs userAdmin again.
+kubectl exec -n mongodb mongo-restore-test -- mongosh \
+  --host mongodb-rs0.mongodb.svc.cluster.local:27017 \
+  --authenticationDatabase admin \
+  -u restore_drill -p "$DRILL_PW" \
+  --quiet \
+  --eval 'db.getSiblingDB("LibreChat_restore").getCollectionNames().forEach(c => db.getSiblingDB("LibreChat_restore").getCollection(c).drop())'
+kubectl exec -n mongodb mongo-restore-test -- mongosh \
+  --host mongodb-rs0.mongodb.svc.cluster.local:27017 \
+  --authenticationDatabase admin \
+  -u "$USERADMIN_USER" -p "$USERADMIN_PW" \
+  --quiet \
+  --eval 'db.getSiblingDB("admin").runCommand({ dropUser: "restore_drill" })'
 kubectl delete pod -n mongodb mongo-restore-test
 rm /tmp/LibreChat-YYYYMMDD-HHMMSS.archive.gz
 ```
 
-Optionally exercise the real-DR variant under controlled conditions: after the first (empty-scratch, no `--drop`) drill, run a second `mongorestore` pass against the now-populated `LibreChat_restore` **with `--drop`** and re-verify the counts — that is the path real disasters take, and the only way to meet it before an actual disaster.
+**If the drill aborts midway, drop the temp user first.** The drill user outlives a failed run and holds cluster-wide restore and read privileges; the cleanup above is the only thing that removes it. If the pod was already deleted, start it again (step 2) and run just the step-7 `dropUser` command against it before doing anything else. A leftover `LibreChat_restore` scratch database is inert; empty it the same way (step 7) when convenient.
 
-For a real disaster recovery into a rebuilt cluster, the same procedure restores into the recreated `LibreChat` database — **with `--drop`**, per the semantics above — using the newest **pre-incident** archive, not blindly the newest file. See Step 7 in [disaster-recovery.md](disaster-recovery.md).
+Optionally exercise the real-DR variant under controlled conditions: after the first (empty-scratch, no `--drop`) drill, run the step-5 `mongorestore` a second time **with `--drop`** and re-run the counts — the restore role's `dropCollection` covers that path, and it is the closest rehearsal of the real disaster below.
+
+**Real disaster recovery — restoring into the live `LibreChat` database.** This step replaces live data: **`--drop` deletes every collection in the target database before writing the archive over it.** This is the disaster step, not a drill — confirm twice that the archive is the newest **pre-incident** one (not blindly the newest file on the share) before running it. Rebuild the temporary restore-role user exactly as in drill steps 2 and 4, copy the chosen archive in as in step 3, then:
+
+```bash
+# Restore into the REAL LibreChat database, replacing what is there.
+# Same-name restore, so no --nsFrom/--nsTo mapping. Plain archive restore —
+# deliberately NO oplog flags (--oplogReplay needs a custom anyAction role;
+# it stays a documented upgrade path only — see Snapshot consistency).
+kubectl exec -n mongodb mongo-restore-test -- mongorestore \
+  --host mongodb-rs0.mongodb.svc.cluster.local:27017 \
+  --authenticationDatabase admin \
+  -u restore_drill -p "$DRILL_PW" \
+  --gzip --archive=/tmp/restore.archive.gz \
+  --drop
+
+# Verify counts on the core collections, same loop as drill step 6.
+kubectl exec -n mongodb mongo-restore-test -- mongosh \
+  --host mongodb-rs0.mongodb.svc.cluster.local:27017 \
+  --authenticationDatabase admin \
+  -u restore_drill -p "$DRILL_PW" \
+  LibreChat --quiet \
+  --eval '["conversations", "messages", "users"].forEach(c => print(c, db.getCollection(c).countDocuments({})));'
+
+# Drop the temp user (drill step 7) and clean up the pod.
+kubectl exec -n mongodb mongo-restore-test -- mongosh \
+  --host mongodb-rs0.mongodb.svc.cluster.local:27017 \
+  --authenticationDatabase admin \
+  -u "$USERADMIN_USER" -p "$USERADMIN_PW" \
+  --quiet \
+  --eval 'db.getSiblingDB("admin").runCommand({ dropUser: "restore_drill" })'
+kubectl delete pod -n mongodb mongo-restore-test
+```
+
+See Step 7 in [disaster-recovery.md](disaster-recovery.md) for where this fits in the full rebuild sequence.
 
 ---
 
