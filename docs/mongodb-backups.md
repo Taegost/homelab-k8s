@@ -46,10 +46,10 @@ Three things are deliberate in this table:
 Dumps land at:
 
 ```
-/mnt/user/Backups/mongodb/librechat-db-backups/LibreChat/LibreChat-YYYYMMDD-HHMMSS.archive.gz
+/mnt/user/Backups/mongodb/librechat-db-backups/LibreChat-YYYYMMDD-HHMMSS.archive.gz
 ```
 
-Two layers make up the path: the `smb-backups` StorageClass subDir template (`${pvc.metadata.namespace}/${pvc.metadata.name}`) maps the PVC to `mongodb/librechat-db-backups/`, and the script scopes everything it creates or globs inside a per-database subfolder (`$BACKUP_DIR/$DB_NAME` = `LibreChat/`) — the published archives, the hidden in-flight temps, the retention listing, and the orphan sweep all live inside it, so one database's housekeeping can never see another's even if two jobs ever share a PVC.
+One layer makes up the path: the `smb-backups` StorageClass subDir template (`${pvc.metadata.namespace}/${pvc.metadata.name}`) maps the PVC to `mongodb/librechat-db-backups/`, and the archives land directly in that folder — the flat layout the PG fleet uses. The database name is the filename prefix and does the scoping: published archives read `${DB_NAME}-*.archive.gz` and hidden in-flight temps `.${DB_NAME}.*`, and both the retention listing and the orphan sweep glob those prefixes, so one database's housekeeping can never see another's even if two jobs ever share a PVC.
 
 **The PVC name is permanent.** The subDir template derives the Unraid folder from namespace + PVC name, so renaming `librechat-db-backups` would silently orphan the existing backup history — new dumps would start landing in a fresh empty folder while the old recovery points stay behind under the old name. Never rename; migrate data first if a rename is ever truly required. `reclaimPolicy` on `smb-backups` is `Retain` — deleting the PVC never deletes the backup data on Unraid.
 
@@ -63,7 +63,7 @@ Configuration is 100% environment; the script never changes per app.
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `DB_NAME` | (required) | Database to dump. Also names the dump subfolder and anchors every glob inside it. Identifier-style name required (`A-Za-z0-9_-`); a job without it fails immediately. |
+| `DB_NAME` | (required) | Database to dump. Also prefixes every artifact filename and anchors the retention/sweep globs. Identifier-style name required (`A-Za-z0-9_-`); a job without it fails immediately. |
 | `DB_USER` | (required) | The database user (URI userinfo). Identifier-style name required (`A-Za-z0-9_-`) — a `:` or `@` here would be mis-split by mongodump's URI parser into a cryptic auth failure naming the wrong principal. |
 | `DB_PASSWORD` | (required) | Via `secretKeyRef` the app's `<app>-db-credentials` Secret (namespace `mongodb`, key `password`). **Alphanumeric-only** — see the credential rules below. |
 | `MONGO_HOST` | `mongodb-rs0.mongodb.svc.cluster.local:27017` | Host:port to dump from (the replica-set headless service). |
@@ -218,7 +218,7 @@ Worked example — restoring the latest `LibreChat` archive into a scratch datab
 
 ```bash
 # 1. Get an archive. Either grab the newest file from the Unraid share
-#    (Backups/mongodb/librechat-db-backups/LibreChat/) or trigger a fresh one
+#    (Backups/mongodb/librechat-db-backups/) or trigger a fresh one
 #    via the guarded manual-trigger sequence above.
 
 # 2. Start a restore pod with the pinned backup image (same lockstep tag as

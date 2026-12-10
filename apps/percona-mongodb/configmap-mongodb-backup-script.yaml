@@ -58,7 +58,9 @@ data:
     #                      orphan sweep section). Same numeric validation
     #                      as the other two knobs
     #   BACKUP_DIR         output directory (default /backups -- the job's
-    #                      PVC); artifacts land in $BACKUP_DIR/$DB_NAME
+    #                      PVC); artifacts land directly in $BACKUP_DIR,
+    #                      filename-prefixed with the database name (the
+    #                      flat PG-fleet layout)
     #   TZ                 filename timestamp zone -- the script sets none
     #                      and relies on the caller. The percona image ships
     #                      NO tzdata: an IANA name (TZ=America/New_York)
@@ -86,21 +88,21 @@ data:
     # --- Configuration ---------------------------------------------------------
 
     # Without DB_NAME there is nothing to dump -- and worse, an empty name
-    # would collapse the dump folder onto $BACKUP_DIR itself and produce a
-    # prune glob able to match other databases' files. Die here instead.
+    # would un-anchor every filename prefix and glob, letting retention
+    # match other databases' files. Die here instead.
     if [ -z "${DB_NAME:-}" ]; then
         echo "ERROR: DB_NAME is not set -- each backup job must name its database." >&2
         exit 1
     fi
 
-    # DB_NAME feeds mkdir -p $BACKUP_DIR/$DB_NAME, every retention/sweep
-    # glob, and the URI userinfo + path segment. Reject anything outside
-    # identifier characters so a stray '/', glob metacharacter, or URI
-    # delimiter cannot rescope the dump path or mis-split the URI into a
-    # misleading auth failure.
+    # DB_NAME prefixes every artifact filename and anchors every
+    # retention/sweep glob; it is also the URI userinfo + path segment.
+    # Reject anything outside identifier characters so a stray '/', glob
+    # metacharacter, or URI delimiter cannot rescope the dump path or
+    # mis-split the URI into a misleading auth failure.
     case "$DB_NAME" in
         *[!A-Za-z0-9_-]*)
-            echo "ERROR: DB_NAME contains characters outside A-Za-z0-9_- (got: '$DB_NAME') -- it names the dump folder, the retention globs, and the backup URI; use an identifier-style name." >&2
+            echo "ERROR: DB_NAME contains characters outside A-Za-z0-9_- (got: '$DB_NAME') -- it prefixes the archive filenames, anchors the retention globs, and names the backup URI path; use an identifier-style name." >&2
             exit 1
             ;;
     esac
@@ -193,13 +195,17 @@ data:
 
     # --- Dump folder -------------------------------------------------------------
 
-    # Everything this script creates or globs lives INSIDE
-    # $BACKUP_DIR/$DB_NAME: the published archive, the hidden in-flight
-    # temp, the retention listing, and the orphan sweep. Scoping by folder
-    # keeps one database's housekeeping unable to see another's even if
-    # two jobs ever share a PVC. A mkdir -p failure (share unmounted, SMB
-    # down) aborts here via set -e -- before any credential is read.
-    DUMP_DIR="$BACKUP_DIR/$DB_NAME"
+    # Artifacts land directly in $BACKUP_DIR -- the flat layout the PG
+    # fleet uses -- with the database name as the filename prefix doing
+    # the scoping: published archives read ${DB_NAME}-*.archive.gz, the
+    # hidden in-flight temps .${DB_NAME}.*, and both the retention
+    # listing and the orphan sweep glob those prefixes, so one database's
+    # housekeeping cannot see another's even if two jobs ever share a
+    # PVC. DUMP_DIR aliases BACKUP_DIR to keep the publish/prune/sweep
+    # code below naming the artifact directory generically. A mkdir -p
+    # failure (share unmounted, SMB down) aborts here via set -e --
+    # before any credential is read.
+    DUMP_DIR="$BACKUP_DIR"
     mkdir -p "$DUMP_DIR"
 
     # --- Orphan sweep ------------------------------------------------------------
@@ -469,9 +475,9 @@ data:
     # --- Prune -----------------------------------------------------------------------
 
     # Keep only the newest MAX_BACKUPS archives for THIS database. The
-    # dump folder is already per-database ($BACKUP_DIR/$DB_NAME), but the
-    # glob is still anchored on "${DB_NAME}-*" so only this database's
-    # published archives are ever matched or deleted.
+    # layout is flat (one folder per PVC, PG-fleet shape), so the glob's
+    # anchor on "${DB_NAME}-*" is what scopes retention -- only this
+    # database's published archives are ever matched or deleted.
     #
     # The LISTING is captured separately from the DELETE so a failed
     # enumeration cannot masquerade as an empty backlog. In the old
