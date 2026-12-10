@@ -61,7 +61,7 @@ Rejected alternatives, for the record: baking tzdata into the image or mounting 
 
 Two adjacent details worth keeping together with the TZ rule:
 
-- **Seconds precision in the stamp is load-bearing.** `%H%M%S` keeps the stamp fixed-width and zero-padded, so lexical filename order IS chronological — the retention prune sorts lexically — and two runs finishing in the same minute cannot atomically overwrite each other. With minutes precision, a DST-confused stamp would also have silently collided instead of merely misleading.
+- **Seconds precision in the stamp is load-bearing.** `%H%M%S` keeps the stamp fixed-width and zero-padded, so lexical filename order IS chronological — the retention prune sorts lexically — and two runs can atomically overwrite each other only by finishing in the same second: seconds precision narrows the collision window to that one edge, an explicitly accepted residual risk. With minutes precision, a DST-confused stamp would also have silently collided instead of merely misleading.
 - **The failure is detectable only by reading a published filename.** If a new backup job on this (or any tzdata-less) image ever produces stamps five hours off the schedule table, check the container `TZ` format before anything else — an IANA name slipped in where a POSIX string belongs.
 
 Generalization: on ANY image, decide the two layers separately. IANA names belong in kube-level fields (`spec.timeZone`) evaluated by the controller; container `TZ` may only use an IANA name if the image provably ships tzdata, else use the POSIX string. The silent-failure mode means "it looks fine in dev" proves nothing — compare a produced filename against the wall clock.
