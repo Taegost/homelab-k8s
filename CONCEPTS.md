@@ -78,7 +78,7 @@ A WordPress plugin in `wp-content/mu-plugins/` that loads before regular plugins
 A container image that inherits from an upstream base image and adds application-specific layers (Python packages, system tools, config files). Used when the base image's install tree is immutable at runtime — packages must be baked in at build time. The deployment uses a mutable tag (e.g., `v2026`) with `imagePullPolicy: Always` so rebuilds are picked up automatically; immutable version tags are available for rollback.
 
 ### Dead Hour
-The 02:00–02:59 ET window lost to the DST spring-forward transition. Kubernetes silently skips any CronJob scheduled inside it once a year — no error, just a missing run. The pre-commit CronJob schedule check hard-fails hour-2 schedules with `timeZone: America/New_York`/`US/Eastern` and re-validates the whole `apps/` CronJob and Backup fleet on any CronJob or Backup change — scheduled mariadb-operator Backup CRs reconcile into CronJobs (schedule at the nested `spec.schedule.cron`), so the dead-hour rule covers them identically. New schedules pick an hour outside 02:00–02:59 ET and clear of the slots already taken inside the 01:00–04:15 ET db-backup stagger window.
+The 02:00–02:59 ET window lost to the DST spring-forward transition. Kubernetes silently skips any CronJob scheduled inside it once a year — no error, just a missing run. The pre-commit CronJob schedule check hard-fails hour-2 schedules with `timeZone: America/New_York`/`US/Eastern` and re-validates the whole `apps/` CronJob and Backup fleet on any CronJob or Backup change — scheduled mariadb-operator Backup CRs reconcile into CronJobs (schedule at the nested `spec.schedule.cron`), so the dead-hour rule covers them identically. New schedules pick an hour outside 02:00–02:59 ET and clear of the slots already taken by the staggered db-backup fleet.
 
 ## Backup Patterns
 
@@ -97,6 +97,9 @@ Best-effort by design — a failed sweep never fails the backup run. It is the o
 A scheduled verification job that goes red when the expected backup artifact is missing, structurally invalid, or stale — the compensating control for failures that leave every producing job green, such as a wedged schedule chain, an absent or dead producer, mass pruning, or at-rest corruption.
 
 Read-only by doctrine: it never writes, prunes, or repairs, and mounts its target read-only so it physically cannot. A freshness window slightly longer than the production cadence tolerates one clean miss and reds on the second consecutive one. See also [Atomic Publish](#atomic-publish).
+
+### Version-Pin Lockstep
+The invariant that a backup job's database-client image tag exactly matches its engine cluster's server image pin — dump-client/server version skew breaks dumps silently (a pg_dump or mongodump older than the server major can fail every nightly dump with no alerting). A cluster image bump must bump the paired backup job tags in the same PR. Enforced at commit time by the version-pin pre-commit check, which classifies each backup CronJob's image by engine and pairs it against that engine's cluster manifest pin with exact-tag equality. The engine registry is closed — an image the check cannot classify fails the commit rather than being skipped, so a new engine cannot ship unpaired by accident.
 
 ## Relationships
 

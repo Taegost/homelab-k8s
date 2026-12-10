@@ -87,6 +87,7 @@ Before implementing any change, read the relevant documentation first:
 - **New app deployment with MariaDB database** → `docs/mariadb-runbooks.md`
 - **MariaDB backup process (schedules, restore, adding backups)** → `docs/mariadb-backups.md`
 - **New app deployment with MongoDB database** → `docs/mongodb-runbooks.md`
+- **MongoDB backup process (schedules, restore, adding backups)** → `docs/mongodb-backups.md`
 - **Secrets workflow** → `docs/sealed-secrets.md`
 - **SealedSecrets key backup process (schedule, export, retention, restore)** → `docs/sealed-secrets-key-backup.md`
 - **Cluster recovery or node loss** → `docs/disaster-recovery.md`
@@ -106,7 +107,7 @@ Do not assume context is current. Read the actual files.
 A git pre-commit hook at `.githooks/pre-commit` runs the full validation
 suite automatically. It fires on every commit that touches `.yaml` or `.yml`
 files, any `tests/` harness, or either content-selecting check script
-(`cronjob-schedule-check.sh`, `postgres-version-pin-check.sh`). The hook
+(`cronjob-schedule-check.sh`, `db-version-pin-check.sh`). The hook
 blocks the commit if any check fails.
 
 **One-time setup (per clone):**
@@ -131,21 +132,23 @@ The hook runs these checks (scripts at `.claude/skills/homelab-validate/scripts/
 | Env injection | `env-check.sh` | Deployments missing `envFrom`/`env` blocks (WARN only) |
 | SMB iocharset | `smb-iocharset-check.sh` | SMB StorageClass/PV missing `iocharset=utf8` in mountOptions |
 | CronJob / Backup schedule | `cronjob-schedule-check.sh` | CronJob or Backup CR scheduled inside the 02:00–02:59 ET DST spring-forward dead hour — Kubernetes silently skips that fire once a year (hourly jobs and absent `timeZone` warn, non-blocking). Backup CRs (which the operator reconciles into CronJobs) are read at the nested `spec.schedule.cron` + `spec.timeZone`; identical FAIL/WARN rules for both kinds, and a change to either kind re-validates the whole `apps/` CronJob/Backup fleet |
-| Postgres version pin | `postgres-version-pin-check.sh` | Backup CronJob image tag not exactly matching the CNPG cluster `imageName` (a pg_dump older than the server major breaks every nightly dump with no alerting) |
-| Repo test suite | `tests/test-db-backup.sh`, `tests/test-sealed-secrets-key-export.sh`, `tests/test-mariadb-backup-verify.sh`, `tests/test-cronjob-schedule-check.sh`, `tests/test-postgres-version-pin-check.sh` (live in the repo `tests/` dir; all five re-run together as one suite) | Behavior regressions in the nightly pg_dump script (`MAX_BACKUPS`/`MIN_DUMP_BYTES` guard matrix, atomic publish — failures before publication leave no `*.dump` (a SIGKILL strands only the hidden temp), size floor, prune failure keeps tonight's published dump), the SealedSecrets key-export script (`MAX_EXPORTS` guard matrix, zero-match/403/self-certification failure paths publish nothing, atomic key-before-checksum publish ordering, prune matrix at retention 3, sha256sum failure reddens before publish — the empty-hash green-job bug class), the MariaDB backup verify script (guard matrix: missing/truncated/undersized/stale dump detection, newest-file selection, leading-zero env rejection with the bare-0 floor-disabled default, read-only posture), the CronJob/Backup dead-hour check (hour-expansion matrix incl. wraparound ranges, FAIL/WARN severity boundaries, `US/Eastern` alias, Backup nested `spec.schedule.cron` shape), or the version-pin check (exact lockstep, digest-pin rejection, pairwise mode without a cluster manifest) |
+| DB version pin | `db-version-pin-check.sh` | Backup CronJob image tag not exactly matching its engine's cluster pin — percona-image CronJobs pair against the PSMDB `perconaservermongodb-mongodb.yaml` `image`, CNPG/postgres-image CronJobs against the CNPG `cluster-postgres.yaml` `imageName` (a pg_dump/mongodump older than the server major breaks every nightly dump with no alerting; unknown image prefixes fail rather than skip) |
+| Repo test suite | `tests/test-db-backup.sh`, `tests/test-sealed-secrets-key-export.sh`, `tests/test-mariadb-backup-verify.sh`, `tests/test-mongodb-backup.sh`, `tests/test-cronjob-schedule-check.sh`, `tests/test-db-version-pin-check.sh` (live in the repo `tests/` dir; all six re-run together as one suite) | Behavior regressions in the nightly pg_dump script (`MAX_BACKUPS`/`MIN_DUMP_BYTES` guard matrix, atomic publish — failures before publication leave no `*.dump` (a SIGKILL strands only the hidden temp), size floor, prune failure keeps tonight's published dump), the SealedSecrets key-export script (`MAX_EXPORTS` guard matrix, zero-match/403/self-certification failure paths publish nothing, atomic key-before-checksum publish ordering, prune matrix at retention 3, sha256sum failure reddens before publish — the empty-hash green-job bug class), the MariaDB backup verify script (guard matrix: missing/truncated/undersized/stale dump detection, newest-file selection, leading-zero env rejection with the bare-0 floor-disabled default, read-only posture), the MongoDB backup script (env/charset guard matrices incl. the alphanumeric password allowlist, atomic publish + prune + orphan sweep, stderr redaction, mongodump argv contract), the CronJob/Backup dead-hour check (hour-expansion matrix incl. wraparound ranges, FAIL/WARN severity boundaries, `US/Eastern` alias, Backup nested `spec.schedule.cron` shape), or the version-pin check (exact per-engine lockstep — CNPG CronJobs vs `cluster-postgres.yaml` `imageName`, percona CronJobs vs `perconaservermongodb-mongodb.yaml` `image` — digest-pin rejection, pairwise mode without an engine's cluster manifest, unknown-engine rejection) |
 
 The same suite can be invoked manually: `/homelab-validate`
 
 The IngressRoute, Longhorn fsGroup, NetworkPolicy, probe timeout, capability,
-env injection, Postgres version-pin, and repo test suite checks run
+env injection, DB version-pin, and repo test suite checks run
 conditionally — they only fire when `ingressroute`, `persistentvolumeclaim`,
-`networkpolicy`, `deployment`, the CNPG cluster / `cronjob-*-db-backup` files,
+`networkpolicy`, `deployment`, the CNPG cluster / PSMDB cluster /
+`cronjob-*-db-backup` files,
 or any backup script ConfigMap (`configmap-db-backup-script.yaml`,
 `configmap-sealed-secrets-key-export.yaml`,
-`configmap-mariadb-backup-verify-script.yaml`) / any `tests/` harness / either
+`configmap-mariadb-backup-verify-script.yaml`,
+`configmap-mongodb-backup-script.yaml`) / any `tests/` harness / either
 covered check script (`cronjob-schedule-check.sh`,
-`postgres-version-pin-check.sh`) are staged. Staging any of the test-suite
-triggers re-runs all five harnesses (`tests/test-*.sh`) together, not just
+`db-version-pin-check.sh`) are staged. Staging any of the test-suite
+triggers re-runs all six harnesses (`tests/test-*.sh`) together, not just
 the one whose trigger fired. The
 other seven checks (sync waves, YAML validity, plaintext
 secrets, secret templates, :latest tag guard, SMB iocharset, CronJob/Backup schedule)
@@ -308,7 +311,7 @@ homelab-k8s/
 │   ├── manyfold/                 # Manyfold 3D model manager
 │   ├── mariadb/                  # MariaDB cluster CRDs (Cluster, ConfigMap)
 │   ├── mariadb-operator/         # mariadb-operator Helm values
-│   ├── percona-mongodb/           # MongoDB cluster CRD + sealed secrets
+│   ├── percona-mongodb/           # MongoDB cluster CRD + backup script ConfigMap + sealed secrets
 │   ├── percona-mongodb-operator/  # Percona MongoDB operator Helm values
 │   ├── mealie/                   # Mealie recipe manager
 │   ├── metallb/                  # MetalLB Helm values + IPAddressPool
@@ -334,6 +337,7 @@ homelab-k8s/
 │   ├── mariadb-backups.md           # Nightly MariaDB Backup CR dumps (schedule, restore, new-app steps)
 │   ├── mariadb-runbooks.md          # New app + migration workflows for MariaDB
 │   ├── migration-traefik-docker.md
+│   ├── mongodb-backups.md           # Nightly mongodump backups (schedule, restore, new-app steps)
 │   ├── mongodb-runbooks.md          # New app + migration workflows for MongoDB
 │   ├── n8n-ha-migration.md          # n8n HA migration guide (S3, queue mode)
 │   ├── postgres-backups.md          # Nightly pg_dump backups (schedule, restore, new-app steps)

@@ -252,15 +252,9 @@ Compare counts against the source. If anything looks wrong, fix it before procee
 
 ---
 
-## Enabling backups (deferred)
+## Backups
 
-The Percona Operator supports PITR backups via the `backup` section in the `PerconaServerMongoDB` CR with S3-compatible storage. When an S3-compatible endpoint is available:
-
-1. Create and seal credentials for the S3 endpoint
-2. Add a `backup` section to `apps/percona-mongodb/perconaservermongodb-mongodb.yaml` with:
-   - `storages` block pointing at the S3 endpoint
-   - `tasks` block with a schedule
-3. Document the restore procedure in `docs/disaster-recovery.md`
+Nightly logical backups exist: every application database on the cluster is dumped by its own Kubernetes CronJob to the Unraid `Backups` share (the operator's PBM/S3 backup path is not used — the cluster never talks to S3 by epic decision #89). Schedules, retention, manual triggers, the restore procedure, and the steps for adding a backup to a new app are in [`docs/mongodb-backups.md`](mongodb-backups.md).
 
 ---
 

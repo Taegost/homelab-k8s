@@ -5,9 +5,9 @@ description: Use when about to commit Kubernetes YAML changes in the homelab-k8s
 
 # Homelab Validate
 
-Pre-commit verification for the homelab-k8s GitOps repo. Run before every commit that touches `.yaml` or `.yml` files, any `tests/` harness, or either content-selecting check script (`cronjob-schedule-check.sh`, `postgres-version-pin-check.sh`).
+Pre-commit verification for the homelab-k8s GitOps repo. Run before every commit that touches `.yaml` or `.yml` files, any `tests/` harness, or either content-selecting check script (`cronjob-schedule-check.sh`, `db-version-pin-check.sh`).
 
-Scripts live in `scripts/` — run them from the repo root. The exception is the repo test suite: three behavior-test harnesses that live in the repo's `tests/` directory (see the last three sections — the pre-commit hook invokes them like the scripts below even though they are not part of this skill):
+Scripts live in `scripts/` — run them from the repo root. The exception is the repo test suite: six behavior-test harnesses that live in the repo's `tests/` directory (see the last sections — the pre-commit hook invokes them like the scripts below even though they are not part of this skill):
 
 ```bash
 .claude/skills/homelab-validate/scripts/sync-wave-check.sh
@@ -21,10 +21,13 @@ Scripts live in `scripts/` — run them from the repo root. The exception is the
 .claude/skills/homelab-validate/scripts/env-check.sh
 .claude/skills/homelab-validate/scripts/smb-iocharset-check.sh
 .claude/skills/homelab-validate/scripts/cronjob-schedule-check.sh
-.claude/skills/homelab-validate/scripts/postgres-version-pin-check.sh
+.claude/skills/homelab-validate/scripts/db-version-pin-check.sh
 tests/test-db-backup.sh
+tests/test-sealed-secrets-key-export.sh
+tests/test-mariadb-backup-verify.sh
+tests/test-mongodb-backup.sh
 tests/test-cronjob-schedule-check.sh
-tests/test-postgres-version-pin-check.sh
+tests/test-db-version-pin-check.sh
 ```
 
 ---
@@ -211,18 +214,21 @@ Hour-field expansion supports `*`, `*/n`, `a`, `a/n`, `a-b` (cron-style wrap), `
 
 ---
 
-## Postgres Version Pin Check
+## DB Version Pin Check
 
-**Script:** `scripts/postgres-version-pin-check.sh`
+**Script:** `scripts/db-version-pin-check.sh`
 
-This check runs only when `apps/postgres/cluster-postgres.yaml` or any `apps/*/cronjob-*-db-backup.yaml` is staged. On other commits it exits 0 with SKIP. When run manually with nothing staged it operates on the working tree, so it stays human-runnable.
+This check runs only when a cluster reference manifest (`apps/postgres/cluster-postgres.yaml` or `apps/percona-mongodb/perconaservermongodb-mongodb.yaml`) or any `apps/*/cronjob-*-db-backup.yaml` is staged. On other commits it exits 0 with SKIP. When run manually with nothing staged it operates on the working tree, so it stays human-runnable.
 
-Enforces EXACT version lockstep between the CNPG cluster image and every nightly backup job:
+Enforces EXACT version lockstep per database engine — each backup job is paired with its OWN engine's cluster pin:
 
-- The version is the tag after the colon in the image's LAST path segment — `ghcr.io/cloudnative-pg/postgresql:18.3` → `18.3`, `postgres:18.3` → `18.3`, `registry:5000/postgres:18.3` → `18.3`. A registry port is not a tag: `registry:5000/postgres` is tagless and FAILs.
-- **FAIL** when any backup job's image tag differs from the cluster's `imageName` tag. pg_dump older than the server's major version breaks every nightly dump for that app, with no alerting until a restore is attempted — hence exact equality, not just same-major.
+- **CNPG (Postgres):** CronJobs running `ghcr.io/cloudnative-pg/*` or postgres images pair against `apps/postgres/cluster-postgres.yaml` `spec.imageName` — pg_dump lockstep.
+- **PSMDB (MongoDB):** CronJobs running `percona/percona-server-mongodb` images pair against `apps/percona-mongodb/perconaservermongodb-mongodb.yaml` `spec.image` — mongodump lockstep.
+- The engine registry is a CLOSED set: an unrecognized image prefix FAILs with an "unknown engine" error naming the image — a backup job is never silently skipped, and adding an engine requires teaching the check the pairing explicitly.
+- The version is the tag after the colon in the image's LAST path segment — `ghcr.io/cloudnative-pg/postgresql:18.3` → `18.3`, `postgres:18.3` → `18.3`, `registry:5000/postgres:18.3` → `18.3`, `percona/percona-server-mongodb:8.0.19-7` → `8.0.19-7`. A registry port is not a tag: `registry:5000/postgres` is tagless and FAILs.
+- **FAIL** when any backup job's image tag differs from its engine's cluster pin. A dump client (pg_dump / mongodump) older than the server's major version breaks every nightly dump for that app, with no alerting until a restore is attempted — hence exact equality, not just same-major.
 - **FAIL** on digest-pinned or tagless images — they cannot participate in textual lockstep.
-- The check always evaluates the whole relevant file set (cluster + every backup job), not just the staged ones: staging only the cluster still compares it against all backup jobs, read at their index content. Without a cluster manifest the jobs are compared pairwise, so a half-bumped fleet still fails.
+- The check always evaluates the whole relevant file set (both cluster references + every backup job), not just the staged ones: staging only one cluster still compares it against all of that engine's backup jobs, read at their index content. Without an engine's cluster reference its jobs are compared pairwise among themselves (never against another engine's pin), so a half-bumped fleet still fails.
 
 ---
 
@@ -230,7 +236,7 @@ Enforces EXACT version lockstep between the CNPG cluster image and every nightly
 
 **Script:** `tests/test-db-backup.sh` (repo `tests/` directory — the suite members outside this skill's `scripts/`)
 
-Item 15 of the pre-commit hook runs all three `tests/test-*.sh` harnesses together as one suite, whenever the backup script ConfigMap, ANY `tests/` harness, or either covered check script (`cronjob-schedule-check.sh`, `postgres-version-pin-check.sh`) is staged. On other commits it exits 0 with SKIP. The harnesses ARE invoked by the pre-commit hook even though they live in `tests/` rather than `.claude/skills/homelab-validate/scripts/` — they are self-contained behavior test suites (their own die()/begin_case/end_case assertion harnesses), not repo-scanning checks, so they belong beside the other test harnesses, not beside the check scripts. Because the hook's YAML-only early exit would never see a `.sh` file, staging any of the non-YAML triggers also runs the full suite.
+Item 15 of the pre-commit hook runs all six `tests/test-*.sh` harnesses together as one suite, whenever any of the four backup-script ConfigMaps (`configmap-db-backup-script.yaml`, `configmap-sealed-secrets-key-export.yaml`, `configmap-mariadb-backup-verify-script.yaml`, `configmap-mongodb-backup-script.yaml`), ANY `tests/` harness, or either covered check script (`cronjob-schedule-check.sh`, `db-version-pin-check.sh`) is staged. On other commits it exits 0 with SKIP. The harnesses ARE invoked by the pre-commit hook even though they live in `tests/` rather than `.claude/skills/homelab-validate/scripts/` — they are self-contained behavior test suites (their own die()/begin_case/end_case assertion harnesses), not repo-scanning checks, so they belong beside the other test harnesses, not beside the check scripts. Because the hook's YAML-only early exit would never see a `.sh` file, staging any of the non-YAML triggers also runs the full suite.
 
 The harness extracts the shared nightly pg_dump backup script from the ConfigMap YAML block scalar at run time — never a copy-pasted duplicate, so it always tests exactly what is being committed — and runs it under `sh` (mirroring the CronJobs) with stub `pg_dump` (and, for the prune-failure case, stub `rm`) on PATH. No cluster, no database, no python; total runtime is well under a second.
 
@@ -267,11 +273,11 @@ Asserts:
 
 ---
 
-## Postgres Version Pin Check Tests
+## DB Version Pin Check Tests
 
-**Script:** `tests/test-postgres-version-pin-check.sh` (repo `tests/` directory — shares the suite trigger described above)
+**Script:** `tests/test-db-version-pin-check.sh` (repo `tests/` directory — shares the suite trigger described above)
 
-Proves the version-lockstep check with the same fixture-repo isolation, exercising BOTH production modes: staged mode (fixture files git-added — what the hook validates) and working-tree mode (nothing staged — the documented human-runnable fallback).
+Proves the version-lockstep check with the same fixture-repo isolation, exercising BOTH production modes: staged mode (fixture files git-added — what the hook validates) and working-tree mode (nothing staged — the documented human-runnable fallback). The check pairs each backup job with its own engine's cluster pin (CNPG/postgres jobs ↔ `cluster-postgres.yaml` `imageName`; PSMDB/mongodb jobs ↔ `perconaservermongodb-mongodb.yaml` `image`), so the fixture coverage spans both pairings — an unknown engine prefix, a percona-tag skew against the PSMDB pin, and a CNPG-tag skew against the CNPG pin must all FAIL with the per-engine reference named.
 
 Asserts:
 

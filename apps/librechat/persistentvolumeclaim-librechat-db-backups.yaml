@@ -1,0 +1,48 @@
+# PersistentVolumeClaim — librechat-db-backups
+#
+# SMB-backed storage for this app's nightly PSMDB mongodump backup (the
+# cronjob-librechat-db-backup.yaml beside this file), dynamically provisioned
+# by the smb-backups StorageClass. One PVC per app keeps each database's
+# dumps in its own folder on the share.
+#
+# Deploys to the mongodb namespace (explicit below — NOT this app's
+# namespace) so the backup CronJob can read the app's existing
+# librechat-db-credentials Secret there; credentials are never duplicated
+# out of mongodb. The file lives in the app dir so all of the app's
+# manifests stay in one place.
+#
+# On Unraid, data is stored at:
+#   /mnt/user/Backups/mongodb/librechat-db-backups/
+# (the smb-backups subDir template is ${pvc.metadata.namespace}/${pvc.metadata.name})
+#
+# THE PVC NAME IS PERMANENT: the smb-backups subDir template derives the
+# Unraid folder from namespace + PVC name, so renaming this resource would
+# silently orphan the existing backup history — new dumps would start
+# landing in a fresh empty folder while the old recovery points stay behind
+# under the old name. Never rename; migrate data first if a rename is ever
+# truly required.
+#
+# No fsGroup is needed on the backup pods that mount this PVC (deliberately
+# absent from the CronJob's securityContext): the smb-backups share is
+# mounted noperm/file_mode=0777, so every UID can read and write regardless
+# of ownership. fsGroup is a Longhorn-only concern (fresh Longhorn volumes
+# are provisioned root-owned and need the chown); it does nothing on SMB.
+#
+# The 10Gi request is nominal only: SMB-backed volumes are not pre-allocated
+# and the request is effectively ignored — the real ceiling is the Unraid
+# share's free space. Retention (MAX_BACKUPS, default 14) prunes old dumps.
+#
+# reclaimPolicy is Retain (set on the StorageClass) — deleting this PVC
+# does NOT delete the backup data on Unraid.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: librechat-db-backups
+  namespace: mongodb
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: smb-backups
+  resources:
+    requests:
+      storage: 10Gi
