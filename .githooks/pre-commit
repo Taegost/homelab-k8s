@@ -160,17 +160,18 @@ else
   echo "[14/15] DB version-pin lockstep — SKIP (no CNPG cluster-postgres.yaml / PSMDB perconaservermongodb-mongodb.yaml reference or db-backup CronJob changed)"
 fi
 
-# 15. Repo test suite — the five self-contained behavior-test harnesses in
+# 15. Repo test suite — the six self-contained behavior-test harnesses in
 #     tests/ (they live outside .claude/skills/homelab-validate/ because
 #     they assert behavior, not repo state). Runs when ANY backup script
 #     ConfigMap (db-backup-script, sealed-secrets-key-export,
-#     mariadb-backup-verify-script), ANY tests/ harness, or EITHER covered
-#     check script (cronjob-schedule-check, db-version-pin-check) is
-#     staged: any of those can change what the cases assert or how the
-#     checks behave, so all five harnesses re-run together as one suite.
-#     All five test exactly what is being committed: EVERY harness runs
-#     against an INDEX SNAPSHOT — the files they touch (all five
-#     harnesses, both check scripts, all three backup-script
+#     mariadb-backup-verify-script, mongodb-backup-script), ANY tests/
+#     harness, or EITHER covered check script (cronjob-schedule-check,
+#     db-version-pin-check) is staged: any of those can change what the
+#     cases assert or how the checks behave, so all six harnesses re-run
+#     together as one suite.
+#     All six test exactly what is being committed: EVERY harness runs
+#     against an INDEX SNAPSHOT — the files they touch (all six
+#     harnesses, both check scripts, all four backup-script
 #     ConfigMaps, and both cluster reference manifests) are materialized from the index into a temp dir
 #     preserving the repo's relative layout, with a working-tree cp
 #     fallback only for files absent from the index (untracked), and the
@@ -183,10 +184,10 @@ fi
 #     (git add -p): a harness or ConfigMap staged broken while its
 #     working-tree copy was already fixed passed the suite and still
 #     shipped broken.
-if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^apps/sealed-secrets-key-backup/configmap-sealed-secrets-key-export\.yaml$|^apps/mariadb/configmap-mariadb-backup-verify-script\.yaml$|^tests/|cronjob-schedule-check\.sh$|db-version-pin-check\.sh$'; then
+if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^apps/sealed-secrets-key-backup/configmap-sealed-secrets-key-export\.yaml$|^apps/mariadb/configmap-mariadb-backup-verify-script\.yaml$|^apps/percona-mongodb/configmap-mongodb-backup-script\.yaml$|^tests/|cronjob-schedule-check\.sh$|db-version-pin-check\.sh$'; then
   echo ""
-  echo "[15/15] Repo test suite (db-backup / sealed-secrets-key-export / mariadb-backup-verify / cronjob-schedule / db-version-pin)..."
-  # Index snapshot for ALL five harnesses (see rationale above).
+  echo "[15/15] Repo test suite (db-backup / sealed-secrets-key-export / mariadb-backup-verify / mongodb-backup / cronjob-schedule / db-version-pin)..."
+  # Index snapshot for ALL six harnesses (see rationale above).
   SNAP=$(mktemp -d "${TMPDIR:-/tmp}/homelab-precommit-tests.XXXXXX")
   mkdir -p "$SNAP/tests" "$SNAP/apps/postgres" "$SNAP/apps/percona-mongodb" "$SNAP/apps/sealed-secrets-key-backup" "$SNAP/apps/mariadb" "$SNAP/.claude/skills/homelab-validate/scripts"
   for f in \
@@ -195,10 +196,12 @@ if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^
     apps/postgres/configmap-db-backup-script.yaml \
     apps/sealed-secrets-key-backup/configmap-sealed-secrets-key-export.yaml \
     apps/mariadb/configmap-mariadb-backup-verify-script.yaml \
+    apps/percona-mongodb/configmap-mongodb-backup-script.yaml \
     apps/postgres/cluster-postgres.yaml \
     apps/percona-mongodb/perconaservermongodb-mongodb.yaml \
     tests/test-cronjob-schedule-check.sh \
     tests/test-mariadb-backup-verify.sh \
+    tests/test-mongodb-backup.sh \
     tests/test-db-version-pin-check.sh \
     .claude/skills/homelab-validate/scripts/cronjob-schedule-check.sh \
     .claude/skills/homelab-validate/scripts/db-version-pin-check.sh
@@ -212,6 +215,7 @@ if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^
   bash "$SNAP/tests/test-db-backup.sh" || FAILED=1
   bash "$SNAP/tests/test-sealed-secrets-key-export.sh" || FAILED=1
   bash "$SNAP/tests/test-mariadb-backup-verify.sh" || FAILED=1
+  bash "$SNAP/tests/test-mongodb-backup.sh" || FAILED=1
   bash "$SNAP/tests/test-cronjob-schedule-check.sh" || FAILED=1
   bash "$SNAP/tests/test-db-version-pin-check.sh" || FAILED=1
   rm -rf "$SNAP"

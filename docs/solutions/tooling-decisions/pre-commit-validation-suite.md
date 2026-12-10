@@ -1,7 +1,7 @@
 ---
 title: "Pre-Commit Validation Suite — 15 Automated Checks"
 date: 2026-06-21
-last_refreshed: 2026-12-08
+last_refreshed: 2026-12-10
 category: tooling-decisions
 module: homelab
 problem_type: tooling_decision
@@ -52,9 +52,9 @@ This is a GitOps repo where ArgoCD reconciles everything from committed YAML. A 
 | 10 | Deployment files | Capability Check | Missing capabilities for drop-ALL containers |
 | 11 | Deployment files | Env Injection | Containers with no envFrom/env (WARN only) |
 | 14 | CNPG `cluster-postgres.yaml`, PSMDB `perconaservermongodb-mongodb.yaml`, or any `cronjob-*-db-backup.yaml` staged | DB Version-Pin Lockstep | Backup CronJob image tag not exactly matching its ENGINE's cluster pin — percona-image CronJobs pair against the PSMDB `image` pin, CNPG/postgres-image CronJobs against the CNPG `imageName` pin; a dump client (pg_dump/mongodump) older than the server major silently produces broken dumps, and unrecognized image prefixes fail rather than skip (re-checks the whole fleet whenever any one file is staged) |
-| 15 | Any of the three backup-script ConfigMaps, any `tests/` harness, or either covered check script staged | Repo Test Suite | Behavior regressions in the five `tests/` harnesses (pg_dump script, key-export script, MariaDB backup verify script, dead-hour check, version-pin check) — all five re-run together as one suite |
+| 15 | Any of the four backup-script ConfigMaps, any `tests/` harness, or either covered check script staged | Repo Test Suite | Behavior regressions in the six `tests/` harnesses (pg_dump script, key-export script, MariaDB backup verify script, mongodump script, dead-hour check, version-pin check) — all six re-run together as one suite |
 
-The hook fires on more than YAML: staging anything under `tests/`, any of the three backup-script ConfigMaps, or either content-selecting check script (`cronjob-schedule-check.sh`, `db-version-pin-check.sh`) also triggers it — those change what the suite asserts or how the checks behave. The harnesses test exactly what is being committed: the three script harnesses extract their script from the staged index (`git show :path`, working-tree fallback on a fresh clone), and the two check-script harnesses run against an index snapshot materialized into a temp dir (working-tree fallback only for untracked files) — running them bare from the working tree diverges from the commit under partial staging. The staged-index iteration gotcha is documented in `docs/solutions/best-practices/exit-trap-sigkill-age-grace-startup-sweep.md`.
+The hook fires on more than YAML: staging anything under `tests/`, any of the four backup-script ConfigMaps, or either content-selecting check script (`cronjob-schedule-check.sh`, `db-version-pin-check.sh`) also triggers it — those change what the suite asserts or how the checks behave. The harnesses test exactly what is being committed: the four script harnesses extract their script from the staged index (`git show :path`, working-tree fallback on a fresh clone), and the two check-script harnesses run against an index snapshot materialized into a temp dir (working-tree fallback only for untracked files) — running them bare from the working tree diverges from the commit under partial staging. The staged-index iteration gotcha is documented in `docs/solutions/best-practices/exit-trap-sigkill-age-grace-startup-sweep.md`.
 
 ### Installation
 
@@ -79,7 +79,7 @@ ln -sf ../../.githooks/pre-commit .git/hooks/pre-commit
 .claude/skills/homelab-validate/scripts/db-version-pin-check.sh
 ```
 
-The five behavior harnesses live in `tests/` (`test-db-backup.sh`, `test-sealed-secrets-key-export.sh`, `test-mariadb-backup-verify.sh`, `test-cronjob-schedule-check.sh`, `test-db-version-pin-check.sh`) — all five must run through the hook's index-snapshot flow (item 15 in `.githooks/pre-commit`), never bare from the working tree: the snapshot materializes the harnesses, both covered check scripts, AND all three backup-script ConfigMaps from the index, so a harness or ConfigMap staged broken while its working-tree copy is already fixed cannot pass the suite.
+The six behavior harnesses live in `tests/` (`test-db-backup.sh`, `test-sealed-secrets-key-export.sh`, `test-mariadb-backup-verify.sh`, `test-mongodb-backup.sh`, `test-cronjob-schedule-check.sh`, `test-db-version-pin-check.sh`) — all six must run through the hook's index-snapshot flow (item 15 in `.githooks/pre-commit`), never bare from the working tree: the snapshot materializes the harnesses, both covered check scripts, AND all four backup-script ConfigMaps from the index, so a harness or ConfigMap staged broken while its working-tree copy is already fixed cannot pass the suite.
 
 ### Bypass variables
 

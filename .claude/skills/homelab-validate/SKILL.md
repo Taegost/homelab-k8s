@@ -7,7 +7,7 @@ description: Use when about to commit Kubernetes YAML changes in the homelab-k8s
 
 Pre-commit verification for the homelab-k8s GitOps repo. Run before every commit that touches `.yaml` or `.yml` files, any `tests/` harness, or either content-selecting check script (`cronjob-schedule-check.sh`, `db-version-pin-check.sh`).
 
-Scripts live in `scripts/` — run them from the repo root. The exception is the repo test suite: five behavior-test harnesses that live in the repo's `tests/` directory (see the last sections — the pre-commit hook invokes them like the scripts below even though they are not part of this skill):
+Scripts live in `scripts/` — run them from the repo root. The exception is the repo test suite: six behavior-test harnesses that live in the repo's `tests/` directory (see the last sections — the pre-commit hook invokes them like the scripts below even though they are not part of this skill):
 
 ```bash
 .claude/skills/homelab-validate/scripts/sync-wave-check.sh
@@ -23,6 +23,9 @@ Scripts live in `scripts/` — run them from the repo root. The exception is the
 .claude/skills/homelab-validate/scripts/cronjob-schedule-check.sh
 .claude/skills/homelab-validate/scripts/db-version-pin-check.sh
 tests/test-db-backup.sh
+tests/test-sealed-secrets-key-export.sh
+tests/test-mariadb-backup-verify.sh
+tests/test-mongodb-backup.sh
 tests/test-cronjob-schedule-check.sh
 tests/test-db-version-pin-check.sh
 ```
@@ -233,7 +236,7 @@ Enforces EXACT version lockstep per database engine — each backup job is paire
 
 **Script:** `tests/test-db-backup.sh` (repo `tests/` directory — the suite members outside this skill's `scripts/`)
 
-Item 15 of the pre-commit hook runs all five `tests/test-*.sh` harnesses together as one suite, whenever any of the three backup-script ConfigMaps, ANY `tests/` harness, or either covered check script (`cronjob-schedule-check.sh`, `db-version-pin-check.sh`) is staged. On other commits it exits 0 with SKIP. The harnesses ARE invoked by the pre-commit hook even though they live in `tests/` rather than `.claude/skills/homelab-validate/scripts/` — they are self-contained behavior test suites (their own die()/begin_case/end_case assertion harnesses), not repo-scanning checks, so they belong beside the other test harnesses, not beside the check scripts. Because the hook's YAML-only early exit would never see a `.sh` file, staging any of the non-YAML triggers also runs the full suite.
+Item 15 of the pre-commit hook runs all six `tests/test-*.sh` harnesses together as one suite, whenever any of the four backup-script ConfigMaps (`configmap-db-backup-script.yaml`, `configmap-sealed-secrets-key-export.yaml`, `configmap-mariadb-backup-verify-script.yaml`, `configmap-mongodb-backup-script.yaml`), ANY `tests/` harness, or either covered check script (`cronjob-schedule-check.sh`, `db-version-pin-check.sh`) is staged. On other commits it exits 0 with SKIP. The harnesses ARE invoked by the pre-commit hook even though they live in `tests/` rather than `.claude/skills/homelab-validate/scripts/` — they are self-contained behavior test suites (their own die()/begin_case/end_case assertion harnesses), not repo-scanning checks, so they belong beside the other test harnesses, not beside the check scripts. Because the hook's YAML-only early exit would never see a `.sh` file, staging any of the non-YAML triggers also runs the full suite.
 
 The harness extracts the shared nightly pg_dump backup script from the ConfigMap YAML block scalar at run time — never a copy-pasted duplicate, so it always tests exactly what is being committed — and runs it under `sh` (mirroring the CronJobs) with stub `pg_dump` (and, for the prune-failure case, stub `rm`) on PATH. No cluster, no database, no python; total runtime is well under a second.
 
