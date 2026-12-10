@@ -47,12 +47,16 @@ data:
     #                      replica-set headless service)
     #   MIN_DUMP_BYTES     size floor; a smaller archive is deleted and the
     #                      job fails (default 4096). Positive integer, no
-    #                      leading zeros -- validated like MAX_BACKUPS
-    #   MAX_BACKUPS        newest archives to keep per database (default 14)
+    #                      leading zeros, at most 9 digits -- validated
+    #                      like MAX_BACKUPS
+    #   MAX_BACKUPS        newest archives to keep per database (default
+    #                      14). Positive integer, no leading zeros, at
+    #                      most 9 digits (see the numeric-guard comment)
     #   ORPHAN_GRACE_SECONDS  orphan-sweep grace in seconds (default 7200):
     #                      hidden temps older than this are culled as
     #                      stranded; anything younger is kept (see the
-    #                      orphan sweep section)
+    #                      orphan sweep section). Same numeric validation
+    #                      as the other two knobs
     #   BACKUP_DIR         output directory (default /backups -- the job's
     #                      PVC); artifacts land in $BACKUP_DIR/$DB_NAME
     #   TZ                 filename timestamp zone -- the script sets none
@@ -124,31 +128,46 @@ data:
     # see docs/mongodb-backups.md).
     MIN_DUMP_BYTES="${MIN_DUMP_BYTES:-4096}"
 
-    # Numeric knobs must be positive integers with no leading zeros. Zero in
-    # any spelling (0, 00, 010...) corrupts POSIX shell arithmetic: dash
-    # reads leading-zero literals as octal, so $((00 + 1)) is 1 and
-    # $((010 + 1)) is 9 -- a leading-zero retention value can make the
-    # prune delete EVERY archive (tonight's included) on a green job, and a
-    # leading-zero floor silently passes or reddens every dump. See
+    # Numeric knobs must be positive integers with no leading zeros, and at
+    # most 9 digits long. Zero in any spelling (0, 00, 010...) corrupts
+    # POSIX shell arithmetic: dash reads leading-zero literals as octal, so
+    # $((00 + 1)) is 1 and $((010 + 1)) is 9 -- a leading-zero retention
+    # value can make the prune delete EVERY archive (tonight's included) on
+    # a green job, and a leading-zero floor silently passes or reddens
+    # every dump. See
     # docs/solutions/logic-errors/posix-shell-arithmetic-leading-zero-guard.md.
-    # Reject the whole class, loudly, before anything runs.
+    #
+    # The 9-digit cap (the `??????????*` pattern matches any value of 10+
+    # digits) is the overflow twin of that bug: every accepted value stays
+    # below 1e9, so the largest value this script computes --
+    # $((MAX_BACKUPS + 1)) -- can never wrap POSIX integer arithmetic.
+    # Unchecked, dash SILENTLY wraps a 19-digit literal
+    # ($((9999999999999999999 + 1)) -> -9223372036854775808), handing the
+    # prune's `tail -n +N` a garbage N that can select the entire pool for
+    # deletion; a 19-digit operand in a `[ -lt/-ge ]` comparison aborts
+    # with "Illegal number" (rc 2), which a condition context turns into a
+    # silently skipped check. Values >= 1e9 are absurd for all three knobs
+    # (backups kept, byte floor, seconds of grace), so the cap costs
+    # nothing real. Reject the whole class, loudly, before anything runs.
     case "$MIN_DUMP_BYTES" in
-        ''|*[!0-9]*|0*)
-            echo "ERROR: MIN_DUMP_BYTES must be a positive integer (got: '$MIN_DUMP_BYTES')." >&2
+        ''|*[!0-9]*|0*|??????????*)
+            echo "ERROR: MIN_DUMP_BYTES must be a positive integer of at most 9 digits (got: '$MIN_DUMP_BYTES')." >&2
             exit 1
             ;;
     esac
 
     MAX_BACKUPS="${MAX_BACKUPS:-14}"
 
-    # Same class-rejecting guard: MAX_BACKUPS feeds the prune arithmetic
+    # Same class-rejecting guard (leading zeros + 9-digit cap, see the
+    # MIN_DUMP_BYTES block): MAX_BACKUPS feeds the prune arithmetic
     # (`tail -n +$((MAX_BACKUPS + 1))`) directly, where a leading-zero
     # value either silently deletes the entire backup history (00) or
-    # aborts with a cryptic dash "Illegal number" that also deletes the
-    # finished archive via the EXIT trap.
+    # aborts with a cryptic dash "Illegal number", and an overflowing
+    # 10+-digit value wraps to a negative N that can select the ENTIRE
+    # pool for deletion.
     case "$MAX_BACKUPS" in
-        ''|*[!0-9]*|0*)
-            echo "ERROR: MAX_BACKUPS must be a positive integer (got: '$MAX_BACKUPS')." >&2
+        ''|*[!0-9]*|0*|??????????*)
+            echo "ERROR: MAX_BACKUPS must be a positive integer of at most 9 digits (got: '$MAX_BACKUPS')." >&2
             exit 1
             ;;
     esac
@@ -160,13 +179,14 @@ data:
     # below). Default 7200 -- twice the CronJobs' activeDeadlineSeconds
     # (3600) -- so a run that finished on time never has a temp at the
     # gate; a Job wedged past its deadline is the residual risk the
-    # heuristic accepts. Same guard as the other two numbers: a
-    # non-numeric or zero/leading-zero value would corrupt the age
+    # heuristic accepts. Same guard as the other two numbers (leading
+    # zeros + 9-digit cap, see the MIN_DUMP_BYTES block): a non-numeric,
+    # zero/leading-zero, or overflow-length value would corrupt the age
     # comparison inside its if-condition, where set -e does not fire --
     # the sweep would silently cull nothing (verified under dash).
     case "$ORPHAN_GRACE_SECONDS" in
-        ''|*[!0-9]*|0*)
-            echo "ERROR: ORPHAN_GRACE_SECONDS must be a positive integer (got: '$ORPHAN_GRACE_SECONDS')." >&2
+        ''|*[!0-9]*|0*|??????????*)
+            echo "ERROR: ORPHAN_GRACE_SECONDS must be a positive integer of at most 9 digits (got: '$ORPHAN_GRACE_SECONDS')." >&2
             exit 1
             ;;
     esac
@@ -431,10 +451,11 @@ data:
     # block: the image ships no tzdata, so the CronJobs set a POSIX TZ
     # string; an IANA TZ=America/New_York would silently render UTC stamps
     # five hours off the schedule table). Seconds precision keeps the
-    # stamp fixed-width so lexical order IS chronological for the prune,
-    # and keeps two runs finishing within the same minute from atomically
-    # overwriting each other -- seconds precision is free; a silently
-    # vanished recovery point is not.
+    # stamp fixed-width so lexical filename order IS chronological for
+    # the prune, and narrows the overlapping-runs collision window to
+    # same-second finishes -- an explicitly accepted residual risk.
+    # Seconds precision is free; a silently vanished recovery point is
+    # not.
     FILE="$DUMP_DIR/${DB_NAME}-$(date +%Y%m%d-%H%M%S).archive.gz"
 
     # Restore the browse mode (mktemp created 0600), then the atomic
@@ -466,12 +487,24 @@ data:
     # Why lexical sort works: the stamp is fixed-width and zero-padded
     # (YYYYMMDD-HHMMSS), so descending lexical order IS newest-first.
     # `tail -n +$((MAX_BACKUPS + 1))` then yields exactly the surplus to
-    # delete. `xargs -r` remains load-bearing behind the (defensive) empty
-    # guard -- bare `xargs rm` exits non-zero on an empty list -- and the
-    # tr/xargs -0 hop keeps the handoff NUL-delimited so filenames can't
-    # be mis-split. The delete keeps its own failure branch: a refused
-    # unlink is a different fault than a failed enumeration, but both
-    # must fail the job.
+    # delete.
+    #
+    # Every stage of the prune is checked individually. In a bare
+    # `a | b | c` pipeline only the LAST stage's status is observable, so
+    # a mid-stage failure (sort hitting an I/O error, say) used to vanish
+    # behind xargs's success and the job printed "Backup OK" with an
+    # unpruned pool. Capturing a stage's output via command substitution
+    # makes the assignment's exit status the substitution's (POSIX,
+    # verified under dash and bash), so the sort and tail stages are each
+    # failed loudly before the rm runs. The tr stage CANNOT be captured
+    # that way: command substitution strips NUL bytes, which would destroy
+    # the very NUL-delimiting tr exists to provide -- so tr stays in the
+    # final pipe, feeding xargs directly. `xargs -r` remains load-bearing
+    # behind the empty guard (bare `xargs rm` exits non-zero on an empty
+    # list) and the tr/xargs -0 hop keeps the handoff NUL-delimited so
+    # filenames can't be mis-split. The delete keeps its own failure
+    # branch: a refused unlink is a different fault than a failed
+    # enumeration, but both must fail the job.
     #
     # A prune failure is a housekeeping error, not a backup error -- keep
     # the published archive, exit red so it is visible.
@@ -483,14 +516,24 @@ data:
     # it is unreachable, but an empty LISTING must never reach the
     # pipeline as a blank line for rm to chew on.
     if [ -n "$LISTING" ]; then
-        if ! printf '%s\n' "$LISTING" |
-            sort -r |
-            tail -n +"$((MAX_BACKUPS + 1))" |
-            tr '\n' '\0' |
-            xargs -0 -r rm -f
-        then
-            echo "ERROR: retention prune failed for $DB_NAME -- tonight's archive $FILE is KEPT; check the share and prune manually." >&2
+        if ! SORTED=$(printf '%s\n' "$LISTING" | sort -r); then
+            echo "ERROR: retention prune failed (sort stage) for $DB_NAME -- tonight's archive $FILE is KEPT; check the share and prune manually." >&2
             exit 1
+        fi
+        if ! SURPLUS=$(printf '%s\n' "$SORTED" | tail -n +"$((MAX_BACKUPS + 1))"); then
+            echo "ERROR: retention prune failed (tail stage) for $DB_NAME -- tonight's archive $FILE is KEPT; check the share and prune manually." >&2
+            exit 1
+        fi
+        # An empty SURPLUS (pool within retention) must reach rm as zero
+        # bytes, exactly as the old pipeline behaved (tail emitted nothing,
+        # xargs -r no-oped): the re-fed printf below would otherwise turn
+        # an empty capture into a blank line -- one NUL -- for rm to chew
+        # on.
+        if [ -n "$SURPLUS" ]; then
+            if ! printf '%s\n' "$SURPLUS" | tr '\n' '\0' | xargs -0 -r rm -f; then
+                echo "ERROR: retention prune failed for $DB_NAME -- tonight's archive $FILE is KEPT; check the share and prune manually." >&2
+                exit 1
+            fi
         fi
     fi
 

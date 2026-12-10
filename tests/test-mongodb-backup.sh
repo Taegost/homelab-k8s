@@ -57,7 +57,7 @@
 # Usage: ./tests/test-mongodb-backup.sh   (the pre-commit hook invokes it
 #        from the staged-index snapshot as `bash tests/test-mongodb-backup.sh`;
 #        the script is POSIX and runs the same under both)
-# Case total: 22 (one begin_case per PASS line -- keep this in step when
+# Case total: 25 (one begin_case per PASS line -- keep this in step when
 # adding or removing cases).
 # Runtime budget: well under 10 seconds on one core.
 
@@ -270,6 +270,23 @@ exec /bin/ls "$@"
 EOF
 chmod 0755 "$STUBLS/ls"
 
+# sort stub for the prune mid-stage-failure case: exits 1 without sorting,
+# simulating the failure class the stage-checked prune exists to surface
+# (in a bare a|b|c pipeline only xargs's status was observable, so a
+# failing sort used to vanish behind "Backup OK"). Scoped to that one case
+# via PATH, exactly like the rm and ls stubs above. No delegation needed:
+# the backup script's only sort call site is the prune's descending sort.
+STUBSF="$WORK/bin-sortfail"
+mkdir -p "$STUBSF"
+cat > "$STUBSF/sort" <<'EOF'
+#!/bin/sh
+# test stub: simulate a failed sort (temp-space/OOM I/O error) inside the
+# prune pipeline -- the stage whose failure a one-`if`-around-the-whole-
+# pipeline prune swallows behind xargs's exit status.
+exit 1
+EOF
+chmod 0755 "$STUBSF/sort"
+
 # Temp-name collision probe for the overlap case: evaluates the extracted
 # script's DUMP_TMP assignment TWICE within one shell process. $$ is
 # constant across both evaluations -- exactly the production condition,
@@ -480,7 +497,7 @@ for bad in 0 00 010 09 abc " 5" +5; do
     a_grep "MAX_BACKUPS must be a positive integer" "$LOG" "MAX_BACKUPS=$bad"
     a_no_grep "Orphan sweep" "$LOG" "MAX_BACKUPS=$bad fires before the sweep"
 done
-for good in "" 5 10; do
+for good in "" 5 10 999999999; do
     fresh_dir "c5"
     CFG_MAX="$good"
     rc=0; invoke "$LOG" || rc=$?
@@ -877,6 +894,96 @@ for c in "$cap1" "$cap2"; do
         *) a_fail "stderr capture temp not pinned to /tmp: $c" ;;
     esac
 done
+end_case
+
+# --- Case 23: numeric length cap on MIN/GRACE (PR 100 finding 1) ----------------
+# (Remediation cases 23-25: the 9-digit cap and the stage-checked prune.)
+
+begin_case "numeric cap rejects 10-digit and 19-digit MIN_DUMP_BYTES / ORPHAN_GRACE_SECONDS before any dump work"
+# The cap pattern (`??????????*`) rejects anything 10+ digits long.
+# 1000000000 pins the exact reject boundary; the 19-digit value is the
+# shape reported for the overflow class -- dash silently wraps it in $(( ))
+# arithmetic (9999999999999999999 + 1 -> -9223372036854775808) and a
+# `[ -ge ]` comparison aborts with "Illegal number" inside a condition,
+# silently skipping the check. MAX_BACKUPS has its own dedicated case
+# (24) because its overflow is the one that can delete the whole pool.
+for badlen in 1000000000 9999999999999999999; do
+    reset_cfg
+    fresh_dir "c23min"
+    CFG_MIN="$badlen"
+    rc=0; invoke "$LOG" || rc=$?
+    a_rc 1 "$rc" "MIN_DUMP_BYTES=$badlen"
+    a_grep "MIN_DUMP_BYTES must be a positive integer" "$LOG" "MIN_DUMP_BYTES=$badlen"
+    a_grep "9 digits" "$LOG" "MIN_DUMP_BYTES=$badlen names the cap"
+    a_no_grep "Orphan sweep" "$LOG" "MIN_DUMP_BYTES=$badlen fires before the sweep"
+    [ ! -e "$CAPTURE" ] || a_fail "MIN_DUMP_BYTES=$badlen: mongodump was invoked despite the guard"
+
+    reset_cfg
+    fresh_dir "c23grace"
+    CFG_GRACE="$badlen"
+    rc=0; invoke "$LOG" || rc=$?
+    a_rc 1 "$rc" "ORPHAN_GRACE_SECONDS=$badlen"
+    a_grep "ORPHAN_GRACE_SECONDS must be a positive integer" "$LOG" "ORPHAN_GRACE_SECONDS=$badlen"
+    a_grep "9 digits" "$LOG" "ORPHAN_GRACE_SECONDS=$badlen names the cap"
+    a_no_grep "Orphan sweep" "$LOG" "ORPHAN_GRACE_SECONDS=$badlen fires before the sweep"
+    [ ! -e "$CAPTURE" ] || a_fail "ORPHAN_GRACE_SECONDS=$badlen: mongodump was invoked despite the guard"
+done
+end_case
+
+# --- Case 24: MAX_BACKUPS overflow + 9-digit boundary ----------------------------
+
+begin_case "19-digit MAX_BACKUPS is guard-rejected deleting nothing; 9-digit boundary is accepted"
+reset_cfg
+fresh_dir "c24a"
+# Seeded backlog proves the guard fires before ANY deletion: the wrapped
+# arithmetic this guard exists to prevent would hand the prune a tail N
+# that selects the ENTIRE pool -- here nothing may disappear.
+seed_archives 3
+CFG_MAX=9999999999999999999
+rc=0; invoke "$LOG" || rc=$?
+a_rc 1 "$rc" "MAX_BACKUPS 19-digit rejected"
+a_grep "MAX_BACKUPS must be a positive integer" "$LOG" "19-digit guard message"
+a_grep "9 digits" "$LOG" "19-digit message names the cap"
+a_eq 3 "$(count_dumps)" "no archive deleted by the guard rejection"
+a_no_grep "Orphan sweep" "$LOG" "19-digit guard fires before the sweep"
+[ ! -e "$CAPTURE" ] || a_fail "mongodump was invoked despite the MAX_BACKUPS guard"
+# Boundary accept: 9 digits is the widest accepted value. Driving the
+# guard branch AND the prune arithmetic ($((999999999 + 1)) = 1000000000
+# into tail -n +N, on a pool well under the limit) in one full green run.
+reset_cfg
+fresh_dir "c24b"
+CFG_MAX=999999999
+rc=0; invoke "$LOG" || rc=$?
+a_rc 0 "$rc" "MAX_BACKUPS=999999999 boundary accepted"
+a_no_grep "must be a positive integer" "$LOG" "9-digit boundary rejected wrongly"
+a_grep "Backup OK:" "$LOG" "9-digit boundary run completed"
+end_case
+
+# --- Case 25: prune mid-stage (sort) failure surfaces and deletes nothing --------
+
+begin_case "prune sort-stage failure exits 1 and keeps tonight's dump and the whole backlog"
+reset_cfg
+fresh_dir "c25"
+# Same fixture shape as case 15 (20 seeded + tonight's = 21). The stubbed
+# sort fails the prune's FIRST checked stage; before the stage-check this
+# failure was invisible (a bare pipeline reports only xargs's status) and
+# the job printed "Backup OK" with an unpruned pool.
+seed_archives 20
+STUBPATH="$STUBBIN:$STUBSF"
+rc=0; invoke "$LOG" || rc=$?
+STUBPATH="$STUBBIN"
+a_rc 1 "$rc" "sort-stage failure surfaces"
+a_grep "retention prune failed (sort stage)" "$LOG" "sort-stage prune-failure message"
+a_grep "KEPT" "$LOG" "kept-dump notice"
+a_no_grep "Backup OK" "$LOG" "unpruned pool must not report success"
+a_eq 21 "$(count_dumps)" "tonight's dump + all 20 seeded archives still present"
+a_eq 0 "$(count_tmp)" "hidden temp count"
+today=$(TZ=UTC date +%Y%m%d)
+newest=$(ls -1 "$DD" | grep '\.archive\.gz$' | sort | tail -n 1)
+case "$newest" in
+    "$CFG_DB-$today-"??????.archive.gz) ;;
+    *) a_fail "tonight's archive missing or misnamed; newest is: $newest" ;;
+esac
 end_case
 
 # --- Summary ------------------------------------------------------------------
