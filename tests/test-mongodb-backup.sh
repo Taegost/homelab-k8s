@@ -318,7 +318,7 @@ chmod 0755 "$STUBTF/tr"
 # removes the files it created.
 cat > "$WORK/tmpcollide.sh" <<'EOF'
 DB_NAME="$1"; BACKUP_DIR="$2"; SCRIPT="$3"
-DUMP_DIR="$BACKUP_DIR/$DB_NAME"
+eval "$(grep '^DUMP_DIR=' "$SCRIPT")"
 mkdir -p "$DUMP_DIR"
 eval "$(grep '^DUMP_TMP=' "$SCRIPT")"; one=$DUMP_TMP
 eval "$(grep '^DUMP_TMP=' "$SCRIPT")"; two=$DUMP_TMP
@@ -364,17 +364,12 @@ reset_cfg() {
 fresh_dir() {
     BDIR="$WORK/$1"
     mkdir -p "$BDIR"
-    DD="$BDIR/$CFG_DB"
-    # Pre-create the dump folder for cases that seed fixtures into it
-    # before the run (the script mkdir -ps it itself, but seeding happens
-    # first). Guard-case DB values are NOT mkdir'd: they are invalid
-    # identifiers the script must reject before touching the filesystem --
-    # the same class check, so a ../evil style value can never become a
-    # path traversal in the harness itself.
-    case "$CFG_DB" in
-        ""|*[!A-Za-z0-9_-]*) ;;
-        *) mkdir -p "$DD" ;;
-    esac
+    # Flat layout (PG-fleet shape): artifacts land directly in the backup
+    # dir, DB_NAME only a filename prefix -- so the fixture dir IS the
+    # backup dir. Guard-case DB values need no special handling: nothing
+    # DB-derived is ever used as a path by the harness, so a ../evil
+    # style value cannot become a traversal here.
+    DD="$BDIR"
 }
 
 # Runs the extracted script exactly the way production does -- `sh`, config
