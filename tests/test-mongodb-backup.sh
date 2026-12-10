@@ -1015,6 +1015,11 @@ fresh_dir "c26"
 # masking the sort/tail file captures above already close off for their
 # stages.
 seed_archives 20
+# The script's mktemp template is literal /tmp/prune.XXXXXXXXXX (no TMPDIR
+# redirect), so capture-file stranding is observable in the real /tmp. Diff
+# the before/after sets rather than asserting emptiness -- unrelated runs
+# (or a previously interrupted case) may have left legitimate files.
+c26_prune_before=$(ls -1 /tmp/prune.* 2>/dev/null | sort)
 STUBPATH="$STUBBIN:$STUBTF"
 rc=0; invoke "$LOG" || rc=$?
 STUBPATH="$STUBBIN"
@@ -1024,6 +1029,7 @@ a_grep "KEPT" "$LOG" "kept-dump notice"
 a_no_grep "Backup OK" "$LOG" "unpruned pool must not report success"
 a_eq 21 "$(count_dumps)" "tonight's dump + all 20 seeded archives still present"
 a_eq 0 "$(count_tmp)" "hidden temp count"
+a_eq "$c26_prune_before" "$(ls -1 /tmp/prune.* 2>/dev/null | sort)" "no /tmp/prune.* capture file stranded by the tr-failure exit"
 today=$(TZ=UTC date +%Y%m%d)
 newest=$(ls -1 "$DD" | grep '\.archive\.gz$' | sort | tail -n 1)
 case "$newest" in
