@@ -91,6 +91,16 @@ The entry is an MCP HTTP client registration shaped like:
 - **URL:** `https://fastcrw.taegost.com/mcp`
 - **Header:** `Authorization: Bearer <key>`
 
+Illustrative YAML for Hermes's `config.yaml` (convention-inferred — see caveat below):
+
+```yaml
+mcp_servers:
+  fastcrw:
+    url: https://fastcrw.taegost.com/mcp
+    headers:
+      Authorization: Bearer ${FASTCRW_API_KEY}
+```
+
 The key is the same one already delivered to Hermes as `FIRECRAWL_API_KEY` — it reaches Hermes through the SSH `SendEnv` env passthrough described in [the Hermes SSH-sandbox deployment pattern](solutions/conventions/hermes-agent-ssh-sandbox-deployment-pattern.md) (client-side `SendEnv` whitelist paired with the sandbox's `AcceptEnv`; one `SendEnv` line per variable). Upstream publishes no HTTP JSON example for MCP client configuration, so the entry shape above follows standard MCP HTTP-client convention (URL + custom headers). If Hermes's client needs a different spelling, that is a registration-time finding — record the working shape back into this section.
 
 ---
@@ -122,7 +132,7 @@ One extra check each for auth and transport: POSTing JSON-RPC to `/mcp` **withou
 
 ## Traefik timeout dependency
 
-fastCRW sits behind Traefik (`apps/fastcrw/ingressroute-fastcrw.yaml`), and a scrape that escalates the full render ladder — anti-bot challenge handling, then LightPanda, then Chrome-Stealth — can legitimately run up to **~305 seconds server-side** (the engine's own ceiling with `auto_extend_deadline_for_ladder`; fastCRW 504s after that). Traefik's websecure entrypoint therefore carries explicit `respondingTimeouts` — read and write both set to **320s** — in `apps/traefik/values.yaml`, sized just above fastCRW's ceiling so the proxy never kills a scrape the server would still finish.
+fastCRW sits behind Traefik (`apps/fastcrw/ingressroute-fastcrw.yaml`), and a scrape that escalates the full render ladder — anti-bot challenge handling, then LightPanda, then Chrome-Stealth — can legitimately run up to **~305 seconds server-side** (the engine's own ceiling with `auto_extend_deadline_for_ladder`; fastCRW 504s after that). Traefik's websecure entrypoint carries explicit `respondingTimeouts` — read and write both set to **320s** — in `apps/traefik/values.yaml`, pinned just above that ceiling. This is a **cap plus drift insurance, not a fix for broken scrapes**: Traefik v3's default `writeTimeout` is unlimited, so nothing cuts long scrapes at the proxy today — the explicit value guarantees the proxy stays the longer hop even if the chart's defaults ever change, and tightens every websecure route to a bounded 320 s window (public sites included).
 
 The rule that matters when debugging long-scrape failures: **the shortest hop wins** — whichever hop (client → Traefik → fastCRW → renderer) has the shortest timeout cuts the request first. A 504 from Traefik means the proxy timed out (check `respondingTimeouts`); a 504 from fastCRW means the server's own ~305 s ceiling tripped. The two are distinguishable by the response's error source.
 
