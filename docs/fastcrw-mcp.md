@@ -14,7 +14,7 @@ This document covers the endpoint and transport, auth, the tool surface this dep
 | Protocol | JSON-RPC 2.0, MCP protocol version `2025-06-18` |
 | Auth | `Authorization: Bearer <key>` on every request — same API key as the REST API |
 | Public routes | `/health` only (no auth); the MCP endpoint always requires the Bearer key |
-| Tools | 6 visible in this deployment (upstream ships 9 — see [Tool surface](#tool-surface)) |
+| Tools | 7 visible in this deployment (upstream engine surface is 10 — see [Tool surface](#tool-surface)) |
 | Output bounding | Content fields truncated to ~15000 chars by default — see [Output bounding](#output-bounding) |
 
 ---
@@ -31,7 +31,7 @@ Examples below use `$FASTCRW_API_KEY`; never put a real key into a committed fil
 
 ## Tool surface
 
-Six tools are visible in this deployment:
+Seven tools are visible in this deployment:
 
 | Tool | What it does |
 |---|---|
@@ -41,14 +41,19 @@ Six tools are visible in this deployment:
 | `crw_map` | Discover a site's URLs without scraping their content (capped at 100 URLs + 100 sitemaps) |
 | `crw_parse_file` | Extract content from a file rather than a URL |
 | `crw_search` | Web search, routed through the configured SearXNG instance |
+| `crw_enrich` | Fill blank cells of up to 3 rows from the web: reads each row's website, searches for the rest; every cell carries a source URL, excerpt, and status (trust `supported`; `notFound` = no page stated it). Needs an LLM — see the caveat below |
 
-Upstream ships nine tools; the **extract trio** (`crw_extract`, `crw_check_extract_status`, `crw_cancel_extract`) is hidden by `hide_extract_without_llm = true` in the `[mcp]` section of `apps/fastcrw/configmap-fastcrw-config.yaml` — no `[extraction.llm]` key is configured, so those tools could never run, and hiding them keeps the model's tool list to tools that actually work. The same section sets `hide_credits = true` (SaaS credit fields are pure noise in self-hosted responses). If an LLM extraction key is ever configured, drop the flag from the ConfigMap and the three tools appear on the next pod restart.
+Upstream's full engine surface is ten tools — the five base tools plus search, the three-tool extract trio, and `crw_enrich`. The **extract trio** (`crw_extract`, `crw_check_extract_status`, `crw_cancel_extract`) is hidden by `hide_extract_without_llm = true` in the `[mcp]` section of `apps/fastcrw/configmap-fastcrw-config.yaml` — no `[extraction.llm]` key is configured, so those tools could never run, and hiding them keeps the model's tool list to tools that actually work. The same section sets `hide_credits = true` (SaaS credit fields are pure noise in self-hosted responses). If an LLM extraction key is ever configured, drop the flag from the ConfigMap and the three tools appear on the next pod restart.
+
+The `tools/list` filter hides only the extract trio and — without a SearXNG backend — `crw_search`; `crw_enrich` is gated by neither hide flag, so it is always advertised in this embedded (non-proxy) deployment. That is why seven tools are visible rather than six. Upstream's own docs page lists nine tools, but that page is abridged/stale and predates `crw_enrich` — the full v0.55.0 engine surface is ten, and seven of them are visible here once the hidden trio is subtracted.
+
+**`crw_enrich` needs an LLM at call time.** The server accepts either the `[extraction.llm]` config route or per-request BYOK (`llmApiKey` in the request body); with neither, the call errors with `enrich requires an LLM` (`crates/crw-server/src/routes/enrich.rs`). This deployment configures no `[extraction.llm]`, so out of the box the tool errors — a caller can still make it work by passing its own `llmApiKey` per request. It is advertised-but-LLM-dependent, unlike the extract trio, which is hidden outright for the same underlying reason.
 
 ---
 
 ## Valid-but-unadvertised formats
 
-`crw_scrape`'s input schema — what `tools/list` advertises — lists only `markdown`, `html`, and `links`. The server **also accepts**:
+`crw_scrape`'s input schema — what `tools/list` advertises — lists six formats: `markdown`, `html`, `plainText`, `links`, `images`, and `summary`. Of those six, `summary` requires a server-side LLM (`[extraction.llm]`), which this deployment does not configure — requesters should not pass it. The server **also accepts**:
 
 - `rawHtml`
 - `screenshot`
@@ -84,7 +89,7 @@ Net effect: one `screenshot@fullPage` call can land megabytes in context where a
 
 ## Hermes registration
 
-Registering fastCRW as an MCP server in Hermes is a **post-merge, operational step** (unit U5 of the upgrade plan). Registration is runtime config on the Hermes VM — the application config `/opt/data/config.yaml` on its PVC — **not** anything in this git repo.
+Registering fastCRW as an MCP server in Hermes is a **post-merge, operational step** (unit U5 of the upgrade plan). Registration is runtime config on the Hermes agent pod — the application config `/opt/data/config.yaml` on its PVC — **not** anything in this git repo.
 
 The entry is an MCP HTTP client registration shaped like:
 
@@ -98,12 +103,12 @@ mcp_servers:
   fastcrw:
     url: https://fastcrw.taegost.com/mcp
     headers:
-      # Hermes receives the key as FIRECRAWL_API_KEY (SendEnv whitelist) —
-      # interpolate that name here, not FASTCRW_API_KEY.
+      # Hermes loads the key into its own environment as FIRECRAWL_API_KEY (from
+      # /opt/data/.env on its PVC) — interpolate that name here, not FASTCRW_API_KEY.
       Authorization: Bearer ${FIRECRAWL_API_KEY}
 ```
 
-The key is the same one already delivered to Hermes as `FIRECRAWL_API_KEY` — it reaches Hermes through the SSH `SendEnv` env passthrough described in [the Hermes SSH-sandbox deployment pattern](solutions/conventions/hermes-agent-ssh-sandbox-deployment-pattern.md) (client-side `SendEnv` whitelist paired with the sandbox's `AcceptEnv`; one `SendEnv` line per variable). Upstream publishes no HTTP JSON example for MCP client configuration, so the entry shape above follows standard MCP HTTP-client convention (URL + custom headers). If Hermes's client needs a different spelling, that is a registration-time finding — record the working shape back into this section.
+The key is the same one Hermes already loads into its environment as `FIRECRAWL_API_KEY`: the agent pod reads API keys at runtime from `/opt/data/.env` on its Longhorn PVC (documented in the hermes-agent README; plaintext at rest is a known caveat of that file). Do not confuse that source with the SSH `SendEnv FIRECRAWL_API_URL FIRECRAWL_API_KEY` lines in `apps/hermes-agent/configmap-hermes-agent-ssh-config.yaml` (lines 35-36): those live in the agent's SSH *client* config and forward the variables over the agent → sandbox SSH leg only — they fire when the agent SSHes into a sandbox host, and have no role in delivering the key to the agent itself. The full passthrough picture (client-side `SendEnv` whitelist paired with the sandbox's `AcceptEnv`; one `SendEnv` line per variable) is in [the Hermes SSH-sandbox deployment pattern](solutions/conventions/hermes-agent-ssh-sandbox-deployment-pattern.md). Upstream publishes no HTTP JSON example for MCP client configuration, so the entry shape above follows standard MCP HTTP-client convention (URL + custom headers). If Hermes's client needs a different spelling, that is a registration-time finding — record the working shape back into this section.
 
 ---
 
@@ -117,7 +122,8 @@ curl -s -X POST https://fastcrw.taegost.com/mcp -H "Authorization: Bearer $FASTC
 ```
 
 ```bash
-# 2. tools/list (after initialize) — expect exactly 6 tools; the extract trio
+# 2. tools/list (after initialize) — expect exactly 7 tools: the five base tools,
+#    crw_search, and crw_enrich. The extract trio
 #    (crw_extract, crw_check_extract_status, crw_cancel_extract) must be absent.
 curl -s -X POST https://fastcrw.taegost.com/mcp -H "Authorization: Bearer $FASTCRW_API_KEY" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 ```
@@ -150,7 +156,7 @@ The rule that matters when debugging long-scrape failures: **the shortest hop wi
 
 - `docs/plans/2026-12-10-001-feat-fastcrw-upgrade-mcp-plan.md` — upgrade decisions, single-PR scope, U5 verification checklist
 - `docs/solutions/conventions/fastcrw-multi-service-deployment-pattern.md` — deployment pattern: NetworkPolicies, renderer ladder, security contexts
-- `docs/solutions/conventions/hermes-agent-ssh-sandbox-deployment-pattern.md` — Hermes env passthrough (SendEnv) that delivers the API key
+- `docs/solutions/conventions/hermes-agent-ssh-sandbox-deployment-pattern.md` — Hermes SSH env passthrough (SendEnv): forwards API keys from the agent to its sandbox hosts; the agent itself loads keys from `/opt/data/.env` on its PVC
 - `apps/fastcrw/configmap-fastcrw-config.yaml` — `[mcp]` section: tool hiding flags, the bounding override point
 - `apps/fastcrw/ingressroute-fastcrw.yaml` — the MCP route: host, wildcard cert, `default-whitelist`
 - `apps/traefik/values.yaml` — websecure `respondingTimeouts` (320s)

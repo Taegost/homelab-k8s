@@ -62,7 +62,7 @@ The Deployment's args must therefore start with the binary path — `apps/fastcr
             - --host
             - 0.0.0.0
             - --port
-            - 9222
+            - "9222"
             - --advertise-host
             - lightpanda.fastcrw.svc.cluster.local
             - --block-private-networks
@@ -174,7 +174,7 @@ A first-draft comment claimed "Traefik default 60 s read timeout kills long MCP/
 
 Cautionary note: commit `fe0e5ed`'s message still carries the *wrong* framing for U3 ("default 60s proxy timeout killed long scrapes first") — commit messages are historical records and were not rewritten. The authoritative framing lives in the plan (KTD6.D1) and in the two live files (`apps/traefik/values.yaml`, `docs/fastcrw-mcp.md` → "Traefik timeout dependency"). Grep hits in git log are stale by design; don't re-derive timeout facts from a commit message.
 
-**Debugging rule:** the shortest hop wins. Whichever hop (client → Traefik → fastCRW → renderer) has the shortest timeout cuts the request first. A Traefik 504 means the proxy timed out (check `respondingTimeouts`); a fastCRW 504 means the server's own ~305 s ceiling tripped — distinguishable by the response's error source. And because a long-scrape test cannot discriminate a silently-dropped Helm key (the server 504s at ~305 s before the proxy could), the plan's U5.D4 checks Traefik's rendered `/api/rawdata` directly for `writeTimeout: 320s` instead of trusting the behavioral test.
+**Debugging rule:** the shortest hop wins. Whichever hop (client → Traefik → fastCRW → renderer) has the shortest timeout cuts the request first. A Traefik 504 means the proxy timed out (check `respondingTimeouts`); a fastCRW 504 means the server's own ~305 s ceiling tripped — distinguishable by the response's error source. And because a long-scrape test cannot discriminate a silently-dropped Helm key (the server 504s at ~305 s before the proxy could), the plan's U5.D4 reads the Traefik Deployment's container CLI args (`kubectl get deployment -n traefik traefik -o jsonpath='{.spec.template.spec.containers[0].args}'`) and confirms `--entryPoints.websecure.transport.respondingTimeouts.readTimeout=320s` / `writeTimeout=320s` — entrypoint timeouts are static config, which `/api/rawdata` (dynamic routing config only) never shows.
 
 ### Trap 5: MCP endpoint surface control — trim to tools that work, know what is never bounded
 
@@ -192,11 +192,11 @@ The `[mcp]` section of `apps/fastcrw/configmap-fastcrw-config.yaml` shapes what 
     # — revisit only if we need to override.
 ```
 
-- **Tool count:** upstream ships 9; this deployment advertises **6** (`crw_scrape`, `crw_crawl`, `crw_check_crawl_status`, `crw_map`, `crw_parse_file`, `crw_search` — table in `docs/fastcrw-mcp.md`). The extract trio (`crw_extract`, `crw_check_extract_status`, `crw_cancel_extract`) is hidden because no `[extraction.llm]` is configured — those tools could only error, and a model offered a broken tool will eventually call it. If an LLM extraction key is ever configured, drop `hide_extract_without_llm` and the three tools appear on the next pod restart.
+- **Tool count:** the upstream engine surface is ten tools (the upstream docs page listing nine is abridged/stale — it predates `crw_enrich`); this deployment advertises **seven** — the ten minus the hidden extract trio (`crw_scrape`, `crw_crawl`, `crw_check_crawl_status`, `crw_map`, `crw_parse_file`, `crw_search`, `crw_enrich` — table in `docs/fastcrw-mcp.md`). The extract trio (`crw_extract`, `crw_check_extract_status`, `crw_cancel_extract`) is hidden because no `[extraction.llm]` is configured — those tools could only error, and a model offered a broken tool will eventually call it. If an LLM extraction key is ever configured, drop `hide_extract_without_llm` and the three tools appear on the next pod restart. (`crw_enrich` is also LLM-dependent at call time but stays advertised — a per-request BYOK `llmApiKey` can drive it; see `docs/fastcrw-mcp.md`.)
 - **Bounding:** text content fields truncate to ~15000 chars per `default_max_length` (rides the upstream default deliberately — it's the context guardrail, not an oversight). Escape hatches: `maxLength: 0` for unbounded, `startIndex` to resume past a truncation, `limit: 0` for `crw_map` (which is capped at 100 URLs + 100 sitemaps regardless). Truncated responses carry `truncated: true` so the client knows.
 - **Screenshots never bounded — and doubled.** `maxLength` does not apply to screenshots, which return as full base64 (~1.3x the raw size), and protocol `2025-06-18` returns every tool result as *both* a text block and a `structuredContent` object carrying the same value — so a screenshot response doubles again. Net: one `screenshot@fullPage` can land megabytes in model context where a bounded text scrape lands ~15 KB. Use screenshots sparingly; prefer text formats.
-- **Valid-but-unadvertised formats:** `tools/list` advertises only `markdown`, `html`, `links`, but the server also accepts `rawHtml`, `screenshot`, `screenshot@fullPage`, `changeTracking`, and `json`. An MCP client cannot discover these — an agent won't request them unprompted; ask for the format explicitly in the prompt or pass it in hand-written `arguments`.
-- **Verification hook:** the three curls in `docs/fastcrw-mcp.md` (initialize handshake expecting protocol `2025-06-18`; `tools/list` expecting exactly 6 tools with the extract trio absent; a `rawHtml` scrape), plus one auth negative-check — POSTing JSON-RPC without the Bearer header must fail with fastCRW's own auth error, not a proxy error (a proxy error means the route, not the endpoint, is wrong).
+- **Valid-but-unadvertised formats:** `crw_scrape`'s advertised format list is six — `markdown`, `html`, `plainText`, `links`, `images`, `summary` (`summary` needs a server-side LLM, which this deployment does not configure) — but the server also accepts `rawHtml`, `screenshot`, `screenshot@fullPage`, `changeTracking`, and `json`. The unadvertised set is undiscoverable via `tools/list` — an agent won't request them unprompted; ask for the format explicitly in the prompt or pass it in hand-written `arguments`.
+- **Verification hook:** the three curls in `docs/fastcrw-mcp.md` (initialize handshake expecting protocol `2025-06-18`; `tools/list` expecting exactly 7 tools with the extract trio absent; a `rawHtml` scrape), plus one auth negative-check — POSTing JSON-RPC without the Bearer header must fail with fastCRW's own auth error, not a proxy error (a proxy error means the route, not the endpoint, is wrong).
 
 ## Why This Matters
 
@@ -207,7 +207,7 @@ Four of the five traps are **silent** in the direction that matters: a Host-head
 - Bumping `lightpanda/browser` (or any image with a wrapper ENTRYPOINT such as tini): restate the full CMD in the Deployment's `args`, starting with the binary path; keep the wrapper as PID 1 for signal handling.
 - Wiring a browser/CDP renderer to a Kubernetes Service FQDN: treat `--advertise-host` (or the image's equivalent) and the client's `ws_url` host as one rename-unit, and verify the tier with a log-based tier assertion, not just "it didn't error".
 - Adopting new config knobs in fastCRW (or any software where a subsystem attaches conditionally on a backend selector): read the upstream source for the knob's activation conditions; document both the semantics and the inertness/activation gate in the config comment.
-- Sizing proxy timeouts around a server-side ceiling on Traefik v3 (chart 39.x nesting: `ports.<name>.transport.respondingTimeouts`): first establish what the defaults actually are per direction (`writeTimeout` unlimited, `readTimeout` bounds request-body read), then decide cap-vs-fix; check the rendered config (`/api/rawdata`), since a behavioral test cannot discriminate a dropped Helm key.
+- Sizing proxy timeouts around a server-side ceiling on Traefik v3 (chart 39.x nesting: `ports.<name>.transport.respondingTimeouts`): first establish what the defaults actually are per direction (`writeTimeout` unlimited, `readTimeout` bounds request-body read), then decide cap-vs-fix; verify via the Traefik Deployment's container CLI args (entrypoint timeouts are static config — `/api/rawdata` exposes only dynamic routing config and never shows them), since a behavioral test cannot discriminate a dropped Helm key.
 - Exposing a self-hosted MCP server: hide tools the deployment cannot run, ride a deliberate `default_max_length` bounding, and document the unbounded/doubled screenshot behavior before an agent discovers it the expensive way.
 
 ## Examples
@@ -230,7 +230,7 @@ Four of the five traps are **silent** in the direction that matters: a Host-head
             - --host
             - 0.0.0.0
             - --port
-            - 9222
+            - "9222"
             - --advertise-host
             - lightpanda.fastcrw.svc.cluster.local
             - --block-private-networks
@@ -265,12 +265,12 @@ before (`e00951e` "-" side):
 
 after (live `apps/traefik/values.yaml`): the comment now leads with "this is a CAP, not a widening" — Traefik v3's default `writeTimeout` is unlimited, `readTimeout`'s 60 s default bounds only the request-body read, and the 320 s value is drift insurance pinned above the ~305 s server ceiling (full text under Trap 4 above).
 
-**Trap 5 — the tool surface as configured** (from `docs/fastcrw-mcp.md`): 6 visible tools (`crw_scrape`, `crw_crawl`, `crw_check_crawl_status`, `crw_map`, `crw_parse_file`, `crw_search`); upstream's 9 minus the extract trio hidden by `hide_extract_without_llm = true`; `creditCost`/`creditsUsed` fields suppressed by `hide_credits = true`; text bounded at ~15000 chars (`truncated: true` marks cut responses); screenshots exempt from bounding and doubled via text + `structuredContent`.
+**Trap 5 — the tool surface as configured** (from `docs/fastcrw-mcp.md`): 7 visible tools (`crw_scrape`, `crw_crawl`, `crw_check_crawl_status`, `crw_map`, `crw_parse_file`, `crw_search`, `crw_enrich` — the last one advertised but LLM-dependent at call time); the engine surface's ten minus the extract trio hidden by `hide_extract_without_llm = true`; `creditCost`/`creditsUsed` fields suppressed by `hide_credits = true`; text bounded at ~15000 chars (`truncated: true` marks cut responses); screenshots exempt from bounding and doubled via text + `structuredContent`.
 
 **Process — the two review-loop catches** (what "verified" actually bought):
 
 - `e00951e`: round 1 (3 of 4 verifiers) flagged the `respondingTimeouts` comment for carrying the premise KTD6.D1 overturned → comment rewritten in `apps/traefik/values.yaml` and the matching section of `docs/fastcrw-mcp.md`.
-- `a414649`: round 2 caught the Hermes registration snippet interpolating `FASTCRW_API_KEY` where Hermes receives `FIRECRAWL_API_KEY` (SSH `SendEnv` whitelist) — an unset-variable reference that would have sent an empty Bearer header. Operator-shell curl examples keep `FASTCRW_API_KEY`; the Hermes config interpolates `Bearer ${FIRECRAWL_API_KEY}`.
+- `a414649`: round 2 caught the Hermes registration snippet interpolating `FASTCRW_API_KEY` where Hermes receives `FIRECRAWL_API_KEY` — an unset-variable reference that would have sent an empty Bearer header. (Delivery mechanism, corrected: the agent pod loads API keys at runtime from `/opt/data/.env` on its Longhorn PVC; the SSH `SendEnv` lines forward env vars agent→sandbox only.) Operator-shell curl examples keep `FASTCRW_API_KEY`; the Hermes config interpolates `Bearer ${FIRECRAWL_API_KEY}`.
 
 ## References
 

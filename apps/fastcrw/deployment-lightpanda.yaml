@@ -60,7 +60,7 @@ spec:
             - --host
             - 0.0.0.0
             - --port
-            - 9222
+            - "9222"
             # 1.x answers CDP only when the Host header is an IP literal,
             # localhost:*, or the --advertise-host value. Must equal the host
             # in renderer.lightpanda.ws_url (configmap-fastcrw-config.yaml):

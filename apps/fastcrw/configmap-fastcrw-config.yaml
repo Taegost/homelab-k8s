@@ -41,7 +41,7 @@ data:
     # "vanilla" backend; browserless runs the legacy path.
     chrome_context_pool_enabled = true
     # Anti-bot challenge retries bounded to 1: a challenge loop must not burn
-    # the render deadline (plan decision, KTD4 of the 2026-12-10 upgrade plan).
+    # the render deadline (plan decision, KTD4 of docs/plans/2026-12-10-001-feat-fastcrw-upgrade-mcp-plan.md).
     chrome_challenge_max_retries = 1
 
     [renderer.lightpanda]
