@@ -103,8 +103,18 @@ The invariant that a backup job's database-client image tag exactly matches its 
 
 ## Web Crawling
 
+### fastCRW
+The self-hosted web-crawling service at the center of the crawling stack: a REST API plus an MCP endpoint that scrape, crawl, map, and search the web, escalating fetches through the [Renderer Ladder](#renderer-ladder) and routing search through SearXNG.
+
 ### Renderer Ladder
-fastCRW's escalation order for fetching a page: plain HTTP → impersonated HTTP (real Chrome TLS fingerprint, in-process, fires only on anti-bot walls) → LightPanda (lightweight JS renderer, CDP on :9222) → Chrome-Stealth (anti-detection Chromium fallback). fastCRW auto-escalates based on response quality; per-host preferences are learned in memory. LightPanda 1.x answers CDP only when the Host header is an IP literal, `localhost:`, or its `--advertise-host` value — the advertised host must equal the host in `renderer.lightpanda.ws_url` or the tier silently degrades to Chrome-Stealth.
+fastCRW's escalation order for fetching a page: plain HTTP → impersonated HTTP (real Chrome TLS fingerprint, in-process, fires only on anti-bot walls) → LightPanda (lightweight JS renderer, CDP) → Chrome-Stealth (anti-detection Chromium fallback). fastCRW auto-escalates based on response quality; per-host preferences are learned in memory. LightPanda answers CDP only when the Host header is an IP literal, `localhost:`, or its `--advertise-host` value — the advertised host must equal the host in the configured LightPanda WebSocket URL, or the tier silently degrades to Chrome-Stealth.
+
+### crw_* tool surface
+The MCP tool names the supported client (crw-mcp) exposes against fastCRW — `crw_search`, `crw_scrape`, and siblings. Seeing `firecrawl_*` tool names instead signals the wrong client is wired up (firecrawl-mcp), whose search requests this server rejects.
+*Avoid:* treating firecrawl_* names as aliases of the same tools
+
+### crw-mcp modes
+The two ways the MCP client connects to fastCRW: proxy mode (points at the deployed service, authenticates with an API key) and embedded mode (in-process, no service URL). Each mode reads its own environment variable names — variables for one mode are silently ignored by the other, so a mode mismatch leaves config dead with no error.
 
 ## Relationships
 

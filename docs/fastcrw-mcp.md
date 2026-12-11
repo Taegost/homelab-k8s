@@ -29,6 +29,68 @@ Examples below use `$FASTCRW_API_KEY`; never put a real key into a committed fil
 
 ---
 
+## Claude Code client setup (crw-mcp)
+
+The supported MCP client is the `crw-mcp` npm package (official, repo
+`fastcrw/crw`, version-synced to the server). Register it at **user scope**
+(`~/.claude.json` — one of the only two config homes Claude Code reads for
+MCP servers), pointing at this deployment in **proxy mode**:
+
+```bash
+claude mcp add-json -s user fastcrw '{"type":"stdio","command":"npx","args":["-y","crw-mcp"],"env":{"CRW_API_URL":"https://fastcrw.taegost.com","CRW_API_KEY":"your_crw_api_key_here"}}'
+```
+
+The entry that command writes, for reference:
+
+```json
+{
+  "mcpServers": {
+    "fastcrw": {
+      "command": "npx",
+      "args": ["-y", "crw-mcp"],
+      "env": {
+        "CRW_API_URL": "https://fastcrw.taegost.com",
+        "CRW_API_KEY": "<API key from the fastcrw secret>"
+      }
+    }
+  }
+}
+```
+
+Gotchas verified against `crw-mcp` 0.55.0 (2026-12-11):
+
+- **Env vars are `CRW_API_URL` / `CRW_API_KEY`** — confirmed by the binary's
+  own `--help` (`[env: CRW_API_URL=]`, `[env: CRW_API_KEY=]`) and its
+  bundled `init` command. The fastcrw website's Claude Code page
+  (<https://fastcrw.com/integrations/claude-code>, last updated 2026-05-22)
+  documents `FASTCRW_API_KEY` / `FASTCRW_BASE_URL` — those are read by
+  nothing in 0.55.0. Docs are stale; the binary is ground truth.
+- **Without `CRW_API_URL`, crw-mcp runs embedded mode** — a self-contained
+  local scraper. A wrong env var name does not fail loudly: the client
+  starts, works, and never touches this cluster. Always verify proxy mode
+  with a request that must have gone through the server (e.g. check the
+  engine logs for the request).
+- **Do not use Firecrawl's official `firecrawl-mcp` client against this
+  server.** For authenticated sessions it unconditionally appends
+  `alexandria` to every search's `sources`; the server's strict
+  `SearchSource` enum (`web|news|images`, `crw-core-types.rs`) rejects it,
+  so `firecrawl_search` fails with
+  `unknown variant 'alexandria'` on every call. Scrape works (no
+  `sources` field), which hides the breakage. Full write-up:
+  `docs/solutions/integration-issues/fastcrw-mcp-client-config-mismatch.md`.
+- **Only two MCP config homes — settings.json is not one.** Claude Code
+  loads MCP servers from `~/.claude.json` (user/local scope, written by
+  `claude mcp add`) and project `.mcp.json`; `mcpServers` in
+  `~/.claude/settings.json` is never read (verified 2026-12-11: fastcrw
+  defined only there → `claude mcp get fastcrw` reported no such server).
+  The oracle is `claude mcp get <name>` — it prints the effective Scope and
+  Command. After any MCP config change, check it before assuming the file
+  you edited is the one being read. MCP servers spawn at session start;
+  restart Claude Code (or reconnect via `/mcp`) for config changes to take
+  effect.
+
+---
+
 ## Tool surface
 
 Seven tools are visible in this deployment:
@@ -45,7 +107,7 @@ Seven tools are visible in this deployment:
 
 Upstream's full engine surface is ten tools — the five base tools plus search, the three-tool extract trio, and `crw_enrich`. The **extract trio** (`crw_extract`, `crw_check_extract_status`, `crw_cancel_extract`) is hidden by `hide_extract_without_llm = true` in the `[mcp]` section of `apps/fastcrw/configmap-fastcrw-config.yaml` — no `[extraction.llm]` key is configured, so those tools could never run, and hiding them keeps the model's tool list to tools that actually work. The same section sets `hide_credits = true` (SaaS credit fields are pure noise in self-hosted responses). If an LLM extraction key is ever configured, drop the flag from the ConfigMap and the three tools appear on the next pod restart.
 
-The `tools/list` filter hides only the extract trio and — without a SearXNG backend — `crw_search`; `crw_enrich` is gated by neither hide flag, so it is always advertised in this embedded (non-proxy) deployment. That is why seven tools are visible rather than six. Upstream's own docs page lists nine tools, but that page is abridged/stale and predates `crw_enrich` — the full v0.55.0 engine surface is ten, and seven of them are visible here once the hidden trio is subtracted.
+The `tools/list` filter hides only the extract trio and — without a SearXNG backend — `crw_search`; `crw_enrich` is gated by neither hide flag, so it is always advertised. This deployment configures SearXNG (`[search] searxng_url`), so `crw_search` is visible too — that is why seven tools are visible rather than six. Upstream's own docs page lists nine tools, but that page is abridged/stale and predates `crw_enrich` — the full v0.55.0 engine surface is ten, and seven of them are visible here once the hidden trio is subtracted.
 
 **`crw_enrich` needs an LLM at call time.** The server accepts either the `[extraction.llm]` config route or per-request BYOK (`llmApiKey` in the request body); with neither, the call errors with `enrich requires an LLM` (`crates/crw-server/src/routes/enrich.rs`). This deployment configures no `[extraction.llm]`, so out of the box the tool errors — a caller can still make it work by passing its own `llmApiKey` per request. It is advertised-but-LLM-dependent, unlike the extract trio, which is hidden outright for the same underlying reason.
 

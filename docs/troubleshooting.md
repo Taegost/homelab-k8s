@@ -749,6 +749,29 @@ See `docs/searxng.md`.
 
 ---
 
+## fastCRW
+
+### MCP client misconfigured — search tool dead, scrape works
+
+**Symptom:** `firecrawl_search` fails on every call with
+`Invalid search request: unknown variant 'alexandria'`, while
+`firecrawl_scrape` works. Tool names are `firecrawl_*` (Firecrawl's client)
+instead of `crw_*` (fastCRW's own `crw-mcp` client).
+
+**TL;DR — what has actually gone wrong**
+
+| Incident | Looked like | Actually was | Fix |
+|----------|-------------|--------------|-----|
+| Search dead (2026-12-11) | fastCRW 0.55.0 server bug | Claude Code's `fastcrw` MCP connection served by Firecrawl's `firecrawl-mcp` from `~/.claude.json` (user scope), which always appends `alexandria` to search `sources` — the server's strict enum rejects it. The `crw-mcp` entry in `~/.claude/settings.json` never ran (name collision, other file wins) | One config home per name; remove stale user-scope entries; `crw-mcp` with `CRW_API_URL`/`CRW_API_KEY` (NOT the `FASTCRW_*` names the vendor docs show); restart Claude Code |
+
+Full write-up: `docs/solutions/integration-issues/fastcrw-mcp-client-config-mismatch.md`.
+Setup reference: `docs/fastcrw-mcp.md` → "Claude Code client setup".
+
+Key check: `claude mcp get fastcrw` prints the effective definition (Scope +
+Command) — the file you edited may not be the one being read.
+
+---
+
 ## Hermes Agent
 
 ### Honcho peer routing — Desktop sessions write to a ghost `uid-10000` peer

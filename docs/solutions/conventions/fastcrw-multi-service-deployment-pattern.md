@@ -1,6 +1,7 @@
 ---
 title: "Multi-Service Web Crawling Stack Deployment Pattern"
 date: 2026-06-30
+last_updated: 2026-12-11
 category: conventions
 module: homelab
 problem_type: convention
@@ -280,6 +281,12 @@ securityContext:
       - ALL
 ```
 
+`readOnlyRootFilesystem: true` carries a Chromium-specific trap: without a
+writable HOME, crashpad dies with `--database is required` and the browser
+tier returns HTTP 500 on CDP connect. chrome-stealth therefore sets
+`HOME=/tmp`, backed by an emptyDir — see
+`docs/solutions/runtime-errors/chrome-crashpad-readonly-home.md`.
+
 ### ConfigMap with Env Var Override for Secrets
 
 Application config goes in a ConfigMap. Secrets are injected via `secretKeyRef`
@@ -315,10 +322,16 @@ env:
         key: API_KEYS
 ```
 
+The SealedSecret carries a third key, `BROWSERLESS_TOKEN` — consumed by
+chrome-stealth's `TOKEN` env. A malformed v1-era token value here masked the
+whole chrome tier for 163 days; see
+`docs/solutions/runtime-errors/chrome-crashpad-readonly-home.md`.
+
 ### SealedSecret Workflow
 
-App-level SealedSecrets use sync-wave `-1` with dual annotations (decrypted
-before Deployments at wave 0). See `docs/solutions/conventions/sync-wave-ordering.md`
+App-level SealedSecrets carry sync-wave `-1` in
+`spec.template.metadata.annotations` only (decrypted before Deployments at
+wave 0). See `docs/solutions/conventions/sync-wave-ordering.md`
 for the canonical wave reference.
 
 ```bash
@@ -374,9 +387,15 @@ readinessProbe:
 
 ### Recreate Strategy for Single-Replica Deployments
 
-Single-replica deployments use `strategy: Recreate` to avoid port conflicts.
-The default `RollingUpdate` creates the new pod before terminating the old one,
-causing port binding failures.
+Use `strategy: Recreate` when a single-replica pod must not co-run with its
+replacement. Repo-wide, the hard trigger is a Longhorn RWO PVC (see the
+CLAUDE.md rule): `RollingUpdate` creates the new pod while the old one still
+holds the volume attachment, so a new pod landing on a different node can
+never attach. Recreate terminates the old pod first, releasing it.
+
+In this stack only the browser tiers pin Recreate (lightpanda,
+chrome-stealth); the fastcrw API tier is stateless (no PVC) and intentionally
+keeps the default RollingUpdate for zero-downtime config rolls.
 
 ```yaml
 spec:
@@ -411,8 +430,9 @@ between apps causes permission errors or security gaps.
 triggers liveness kills and crash loops. The 5-minute startup window prevents
 this.
 
-**Recreate strategy.** With a single replica, the old pod must terminate before
-the new pod binds the same port. RollingUpdate causes port conflicts.
+**Recreate strategy.** Single-replica pods that must not co-run with their
+replacement (any RWO-PVC holder repo-wide; the browser tiers here) terminate
+the old pod first. The stateless API tier keeps RollingUpdate.
 
 ## When to Apply
 
@@ -431,7 +451,8 @@ scheduling, no security contexts.
 
 ### After: Self-Hosted Stack
 
-14 manifests across 3 directories:
+15 committed manifests across 3 directories (plus the gitignored plaintext
+secret template, local only — absent from fresh clones):
 
 ```text
 apps/fastcrw/
@@ -447,7 +468,7 @@ apps/fastcrw/
 ├── networkpolicy-fastcrw.yaml       # Ingress: traefik, Egress: DNS + browsers + internet
 ├── networkpolicy-lightpanda.yaml    # Ingress: fastcrw, Egress: DNS + internet
 ├── networkpolicy-chrome-stealth.yaml # Ingress: fastcrw, Egress: DNS + internet
-├── secret-fastcrw.yaml              # Plaintext template (gitignored)
+├── secret-fastcrw.yaml              # Plaintext template (gitignored, local only)
 └── (sealedsecret-fastcrw.yaml)      # Sealed version (committed)
 
 apps/manifests/
@@ -460,10 +481,11 @@ apps/traefik/certificates/
 ## Related
 
 - `docs/solutions/runtime-errors/metallb-hairpin-networkpolicy-egress.md` — MetalLB L2 hairpin root cause and namespaceSelector solution
-- `docs/solutions/conventions/sync-wave-ordering.md` — ArgoCD sync wave ordering (SealedSecret dual annotations)
+- `docs/solutions/conventions/sync-wave-ordering.md` — ArgoCD sync wave ordering (SealedSecret wave placement)
 - `docs/solutions/best-practices/security-context-audit-pattern.md` — Per-image security context audit workflow
 - `docs/solutions/conventions/honcho-deployment-patterns.md` — Overlapping patterns (namespaceSelector egress, SealedSecret annotations, exec probe timeouts)
 - `docs/solutions/conventions/hermes-agent-ssh-sandbox-deployment-pattern.md` — Multi-pod deployment with per-container security contexts
 - `docs/solutions/runtime-errors/librechat-deployment-cascade.md` — Sync-wave ordering failure cautionary reference
 - `docs/fastcrw-mcp.md` — MCP endpoint reference (tools, auth, bounding, verification)
 - `docs/solutions/best-practices/fastcrw-major-version-upgrade-traps.md` — Traps from the 0.20.0 → 0.55.0 / LightPanda 1.0.4 upgrade (tini args, advertise-host contract, knob inertness, Traefik timeouts)
+- `docs/solutions/runtime-errors/chrome-crashpad-readonly-home.md` — Chromium under readOnlyRootFilesystem needs a writable HOME (crashpad `--database is required`)

@@ -17,6 +17,13 @@ Search returns empty results with a success response everywhere in the stack:
 Nothing errors. The empty result propagates through every layer as success, so
 there is no stack trace to start from — the whole chain looks healthy.
 
+> **Client-era note (2026-12-11):** `firecrawl_search` was the pre-2026-12-11
+> MCP client surface. The supported client is now crw-mcp speaking `crw_*`
+> tools (`crw_search`, `crw_scrape`); a *client-side* search failure — the
+> `unknown variant 'alexandria'` error — is a different root cause, see
+> `docs/solutions/integration-issues/fastcrw-mcp-client-config-mismatch.md`.
+> This doc covers the server-side empty-results propagation through SearXNG.
+
 First diagnosed 2026-09-03 (PR #65, issue #66).
 
 ## Root Cause
