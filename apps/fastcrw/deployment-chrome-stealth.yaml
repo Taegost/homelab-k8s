@@ -52,6 +52,17 @@ spec:
             - name: http
               containerPort: 3000
           env:
+            # Chromium's crashpad handler writes its database under $HOME/.config.
+            # The image defaults HOME to /home/blessuser, which sits on the
+            # read-only root filesystem — every browser launch dies with
+            # "chrome_crashpad_handler: --database is required" and browserless
+            # returns HTTP 500 on CDP connect. Redirect HOME to the writable
+            # /tmp emptyDir. browserless v2 removed DEFAULT_LAUNCH_ARGS, so
+            # Chrome flags (--disable-crashpad) can't be injected via env —
+            # the HOME redirect is the only container-side fix.
+            # See docs/solutions/runtime-errors/chrome-crashpad-readonly-home.md
+            - name: HOME
+              value: /tmp
             # Browserless v2 defaults to localhost — must bind to 0.0.0.0
             # for the Kubernetes Service to reach the container.
             - name: HOST
