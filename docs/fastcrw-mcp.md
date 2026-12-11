@@ -98,7 +98,9 @@ mcp_servers:
   fastcrw:
     url: https://fastcrw.taegost.com/mcp
     headers:
-      Authorization: Bearer ${FASTCRW_API_KEY}
+      # Hermes receives the key as FIRECRAWL_API_KEY (SendEnv whitelist) —
+      # interpolate that name here, not FASTCRW_API_KEY.
+      Authorization: Bearer ${FIRECRAWL_API_KEY}
 ```
 
 The key is the same one already delivered to Hermes as `FIRECRAWL_API_KEY` — it reaches Hermes through the SSH `SendEnv` env passthrough described in [the Hermes SSH-sandbox deployment pattern](solutions/conventions/hermes-agent-ssh-sandbox-deployment-pattern.md) (client-side `SendEnv` whitelist paired with the sandbox's `AcceptEnv`; one `SendEnv` line per variable). Upstream publishes no HTTP JSON example for MCP client configuration, so the entry shape above follows standard MCP HTTP-client convention (URL + custom headers). If Hermes's client needs a different spelling, that is a registration-time finding — record the working shape back into this section.
