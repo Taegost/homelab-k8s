@@ -3,6 +3,8 @@ title: "feat: Upgrade fastCRW 0.20.0 → 0.55.0 with MCP enablement"
 type: feat
 date: 2026-12-10
 origin: Issue #101 (gh issue view 101 — acceptance criteria are issue-authoritative; fetch at execution time)
+status: completed
+completed_note: U1–U4 implemented and verified (ts-verify-implementation PASS, round 2); U5 is post-merge by design — run its checklist against the cluster after the PR merges
 ---
 
 # Plan: Upgrade fastCRW 0.20.0 → 0.55.0 with MCP enablement

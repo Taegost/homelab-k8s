@@ -53,7 +53,7 @@ Three services coexist in the `fastcrw` namespace:
 
 | Service | Image | Port | Resource Profile | Role |
 |---|---|---|---|---|
-| fastcrw | `ghcr.io/fastcrw/crw:0.55.0` | 3000 | Lightweight (~50 MB idle) | REST API + crawl orchestrator |
+| fastcrw | `ghcr.io/fastcrw/crw:0.55.0` | 3000 | Lightweight (~50 MB idle) | REST API + crawl orchestrator + MCP endpoint (`/mcp`, see docs/fastcrw-mcp.md) |
 | LightPanda | `lightpanda/browser:1.0.4` | 9222 (CDP) | Lightweight (~64 MB idle) | Primary JS renderer |
 | Chrome-Stealth | `ghcr.io/browserless/chromium:v2.27.0` | 3000 | Heavy (3Gi limit) | Fallback JS renderer (anti-detection) |
 
@@ -465,3 +465,5 @@ apps/traefik/certificates/
 - `docs/solutions/conventions/honcho-deployment-patterns.md` — Overlapping patterns (namespaceSelector egress, SealedSecret annotations, exec probe timeouts)
 - `docs/solutions/conventions/hermes-agent-ssh-sandbox-deployment-pattern.md` — Multi-pod deployment with per-container security contexts
 - `docs/solutions/runtime-errors/librechat-deployment-cascade.md` — Sync-wave ordering failure cautionary reference
+- `docs/fastcrw-mcp.md` — MCP endpoint reference (tools, auth, bounding, verification)
+- `docs/solutions/best-practices/fastcrw-major-version-upgrade-traps.md` — Traps from the 0.20.0 → 0.55.0 / LightPanda 1.0.4 upgrade (tini args, advertise-host contract, knob inertness, Traefik timeouts)
