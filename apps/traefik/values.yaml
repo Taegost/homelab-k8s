@@ -56,6 +56,18 @@ ports:
       trustedIPs:
         - "10.0.0.0/8"    # Internal Kubernetes VPC range
     protocol: TCP
+    transport:
+      respondingTimeouts:
+        # fastCRW 0.55.0 server-side render+scrape ceiling is ~305 s; the
+        # Traefik default 60 s read timeout kills long MCP/REST scrapes with
+        # a gateway timeout before the server answers. Shortest-hop-wins:
+        # 320 s here comfortably exceeds the 305 s ceiling.
+        # Entrypoint-level only — Traefik has no per-route responding timeouts,
+        # so this caps every websecure route; the public unauthenticated ones
+        # (wordpress sites, authentik) move from the unlimited writeTimeout
+        # default to this 320 s cap.
+        readTimeout: 320s
+        writeTimeout: 320s
   # LDAPS entrypoint for the Authentik LDAP outpost.
   # Traefik SNI-routes on this port via IngressRouteTCP (passthrough).
   # The LDAP outpost handles TLS termination itself.

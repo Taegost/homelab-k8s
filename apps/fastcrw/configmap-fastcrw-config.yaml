@@ -30,12 +30,19 @@ data:
 
     [renderer]
     http_timeout_ms = 4000
-    lightpanda_timeout_ms = 2500
+    # Upstream 0.55.0 default is now 4000 ms — we ride the default.
+    lightpanda_timeout_ms = 4000
     chrome_timeout_ms = 30000
     chrome_intercept_resources = true
     chrome_nav_budget_ms = 12000
     chrome_backend = "browserless"
+    # Startup logs WARN "chrome_context_pool_enabled = true but chrome_backend =
+    # browserless" — EXPECTED and benign. The context pool only attaches for the
+    # "vanilla" backend; browserless runs the legacy path.
     chrome_context_pool_enabled = true
+    # Anti-bot challenge retries bounded to 1: a challenge loop must not burn
+    # the render deadline (plan decision, KTD4 of the 2026-12-10 upgrade plan).
+    chrome_challenge_max_retries = 1
 
     [renderer.lightpanda]
     ws_url = "ws://lightpanda.fastcrw.svc.cluster.local:9222/"
@@ -45,6 +52,16 @@ data:
 
     [renderer.chrome_pool]
     size = 4
+    # Reserve 3 of 4 pool slots for interactive crw_scrape calls. Semantics are
+    # a HARD partition (Postgres superuser_reserved_connections model, per
+    # upstream reserved_sem.rs): batch renderers (crw_crawl/crw_map) can hold at
+    # most size - reserved permits, so >= 3 slots stay reachable by interactive
+    # calls. INERT today: chrome_context_pool only attaches when chrome_backend
+    # = "vanilla" (ours is "browserless" — chrome-stealth via ws_url), where
+    # upstream maybe_with_pool() logs a WARN and falls back to the legacy path.
+    # The value documents intent and activates automatically if the backend
+    # ever flips to vanilla.
+    reserved_interactive_renders = 3
 
     [search]
     searxng_url = "https://searxng.diceninjagaming.com"
@@ -56,6 +73,18 @@ data:
     query_expand = false
     query_expand_variants = 3
     answer_calibrated = true
+    # safety_blocklist_url rides the upstream default blocklist — revisit only
+    # if we need to override.
+
+    [mcp]
+    # Hide credits: creditCost/creditsUsed are SaaS billing bookkeeping —
+    # meaningless on self-host and pure context-token cost in every response.
+    hide_credits = true
+    # Hide extract tools: no [extraction.llm] is configured, so crw_extract
+    # could only error — keep the advertised tool list to tools that work.
+    hide_extract_without_llm = true
+    # default_max_length rides the upstream default (15000 chars per text field)
+    # — revisit only if we need to override.
 
     [document]
     enabled = true

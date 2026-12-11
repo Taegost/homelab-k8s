@@ -41,7 +41,7 @@ NetworkPolicy rules, node placement constraints based on resource profile, and
 security contexts tuned to the specific container image. A wildcard TLS
 certificate covers all services under `*.taegost.com`.
 
-This pattern emerged from deploying fastCRW (github.com/us/crw) to replace
+This pattern emerged from deploying fastCRW (github.com/fastcrw/crw) to replace
 dependency on external scraping services, while following every established
 homelab convention for security, networking, and GitOps.
 
@@ -53,13 +53,16 @@ Three services coexist in the `fastcrw` namespace:
 
 | Service | Image | Port | Resource Profile | Role |
 |---|---|---|---|---|
-| fastcrw | `ghcr.io/us/crw:v0.19.0` | 3000 | Lightweight (~50 MB idle) | REST API + crawl orchestrator |
-| LightPanda | `lightpanda/browser:0.3.3` | 9222 (CDP) | Lightweight (~64 MB idle) | Primary JS renderer |
+| fastcrw | `ghcr.io/fastcrw/crw:0.55.0` | 3000 | Lightweight (~50 MB idle) | REST API + crawl orchestrator |
+| LightPanda | `lightpanda/browser:1.0.4` | 9222 (CDP) | Lightweight (~64 MB idle) | Primary JS renderer |
 | Chrome-Stealth | `ghcr.io/browserless/chromium:v2.27.0` | 3000 | Heavy (3Gi limit) | Fallback JS renderer (anti-detection) |
 
-Browser tier escalation: HTTP (no browser) → LightPanda (lightweight JS) →
-Chrome-Stealth (anti-detection). fastCRW auto-detects SPAs and escalates
-through tiers based on response quality.
+Renderer ladder (4 tiers, cheapest first, escalated only when the previous
+tier can't serve the page): HTTP (plain fetch) → impersonated HTTP (real
+Chrome TLS fingerprint; fires on anti-bot walls) → LightPanda (CDP :9222,
+lightweight JS) → Chrome-Stealth (browserless v2.27.0, anti-detection).
+fastCRW auto-detects SPAs, anti-bot walls, and weak responses and escalates
+through the tiers accordingly.
 
 ### Per-Pod NetworkPolicy (Not Default-Deny)
 
@@ -261,8 +264,8 @@ For the crawling stack:
 
 | Image | UID | Why | Notes |
 |---|---|---|---|
-| fastcrw | 1000 | Rust static binary, runs as root by default but upstream docker-compose uses cap_drop ALL + read_only | K8s override for defense-in-depth |
-| LightPanda | 1000 | Runs as root by default, no USER in Dockerfile | Port 9222 (> 1024), no capabilities needed |
+| fastcrw | 1000 | 0.55.0 (debian:bookworm-slim): no USER in Dockerfile, EXPOSE 3000 — runs as root by default, K8s enforces UID 1000; upstream docker-compose uses cap_drop ALL + read_only | K8s override for defense-in-depth; posture unchanged from the 0.20.0 audit |
+| LightPanda | 1000 | 1.0.4 (debian:stable-slim): no USER in Dockerfile — runs as root by default, K8s enforces UID 1000 (posture unchanged from 0.3.3); tini is PID 1 ENTRYPOINT, so Deployment args must start with the binary path `/bin/lightpanda` | Port 9222 (> 1024), no capabilities needed |
 | Chrome-Stealth | 999 | Browserless v2 uses `blessuser` (UID 999) | Chromium sandbox requires this UID |
 
 All three use:

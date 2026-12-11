@@ -4,13 +4,15 @@
 # on port 9222. fastCRW uses this as the primary JS rendering tier — it handles
 # most SPA and JavaScript-heavy pages before falling back to Chrome-Stealth.
 #
-# Image runs as root by default (no USER in Dockerfile). K8s overrides to
-# UID 1000 for defense-in-depth. Port 9222 (> 1024) so no capabilities needed.
+# Image runs as root by default (1.0.4: debian:stable-slim, no USER, binary
+# /bin/lightpanda, tini ENTRYPOINT). K8s overrides to UID 1000 for
+# defense-in-depth. Port 9222 (> 1024) so no capabilities needed.
 #
 # Note: LightPanda can OOM/segfault on adversarial pages. The Deployment
 # controller auto-restarts containers (restartPolicy: Always is the default).
 #
-# Dependencies: U2 (namespace)
+# Dependencies: none (namespace already exists). Plan:
+# docs/plans/2026-12-10-001-feat-fastcrw-upgrade-mcp-plan.md (U2 — LightPanda 1.0.4)
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -44,10 +46,34 @@ spec:
           type: RuntimeDefault
       containers:
         - name: lightpanda
-          image: lightpanda/browser:0.3.3
+          image: lightpanda/browser:1.0.4
           ports:
             - name: cdp
               containerPort: 9222
+          args:
+            # ENTRYPOINT is tini (--), so args replace the image CMD and must
+            # start with the binary. Keep tini as PID 1: it installs the
+            # SIGTERM handler LightPanda lacks, so kubectl rollout restarts
+            # don't hang.
+            - /bin/lightpanda
+            - serve
+            - --host
+            - 0.0.0.0
+            - --port
+            - 9222
+            # 1.x answers CDP only when the Host header is an IP literal,
+            # localhost:*, or the --advertise-host value. Must equal the host
+            # in renderer.lightpanda.ws_url (configmap-fastcrw-config.yaml):
+            # lightpanda.fastcrw.svc.cluster.local. A ClusterIP service FQDN
+            # Host header would otherwise be rejected as an unknown host.
+            - --advertise-host
+            - lightpanda.fastcrw.svc.cluster.local
+            # Don't let scraped pages probe RFC1918 space (SSRF guard into
+            # the cluster/pfSense).
+            - --block-private-networks
+          env:
+            - name: LIGHTPANDA_DISABLE_TELEMETRY
+              value: "true"
           securityContext:
             runAsUser: 1000
             runAsNonRoot: true
