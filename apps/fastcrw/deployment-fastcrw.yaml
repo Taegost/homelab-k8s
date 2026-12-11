@@ -1,8 +1,9 @@
 # Deployment — fastCRW (REST API server + crawl orchestrator)
 #
 # Rust-native web scraping backend that provides /v1/scrape, /v1/crawl,
-# /v1/map, /v1/search endpoints. Tiered rendering: HTTP → LightPanda →
-# Chrome-Stealth (auto-escalation based on response quality).
+# /v1/map, /v1/search endpoints. Tiered rendering: HTTP → impersonated
+# HTTP (Chrome TLS fingerprint; fires when a site raises an anti-bot wall)
+# → LightPanda (CDP :9222) → Chrome-Stealth (browserless v2.27.0).
 #
 # Image runs as root by default (no USER in Dockerfile), but upstream
 # docker-compose uses cap_drop ALL + read_only. K8s overrides to UID 1000
@@ -14,7 +15,8 @@
 # fastCRW is lightweight (~50 MB idle) so it prefers memory-tier=small
 # nodes — opposite of the browser pods which avoid small nodes.
 #
-# Dependencies: U2 (namespace), U3 (SealedSecret), U4 (ConfigMap)
+# Dependencies: none — namespace, ConfigMap, and SealedSecret already exist in
+# apps/fastcrw/. Plan: docs/plans/2026-12-10-001-feat-fastcrw-upgrade-mcp-plan.md
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -46,7 +48,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: fastcrw
-          image: ghcr.io/us/crw:0.20.0
+          image: ghcr.io/fastcrw/crw:0.55.0
           ports:
             - name: http
               containerPort: 3000

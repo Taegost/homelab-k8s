@@ -13,7 +13,7 @@
 #
 # SSPL-3.0 licensed — internal use only, no third-party service exposure.
 #
-# Dependencies: U2 (namespace)
+# Dependencies: none. Plan: docs/plans/2026-12-10-001-feat-fastcrw-upgrade-mcp-plan.md
 apiVersion: apps/v1
 kind: Deployment
 metadata:

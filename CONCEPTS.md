@@ -101,6 +101,11 @@ Read-only by doctrine: it never writes, prunes, or repairs, and mounts its targe
 ### Version-Pin Lockstep
 The invariant that a backup job's database-client image tag exactly matches its engine cluster's server image pin — dump-client/server version skew breaks dumps silently (a pg_dump or mongodump older than the server major can fail every nightly dump with no alerting). A cluster image bump must bump the paired backup job tags in the same PR. Enforced at commit time by the version-pin pre-commit check, which classifies each backup CronJob's image by engine and pairs it against that engine's cluster manifest pin with exact-tag equality. The engine registry is closed — an image the check cannot classify fails the commit rather than being skipped, so a new engine cannot ship unpaired by accident.
 
+## Web Crawling
+
+### Renderer Ladder
+fastCRW's escalation order for fetching a page: plain HTTP → impersonated HTTP (real Chrome TLS fingerprint, in-process, fires only on anti-bot walls) → LightPanda (lightweight JS renderer, CDP on :9222) → Chrome-Stealth (anti-detection Chromium fallback). fastCRW auto-escalates based on response quality; per-host preferences are learned in memory. LightPanda 1.x answers CDP only when the Host header is an IP literal, `localhost:`, or its `--advertise-host` value — the advertised host must equal the host in `renderer.lightpanda.ws_url` or the tier silently degrades to Chrome-Stealth.
+
 ## Relationships
 
 - **SealedSecrets** must decrypt (wave -3) before **Percona MongoDB Operator** or **mariadb-operator** CRDs (wave -2) read them
