@@ -1,0 +1,25 @@
+# Service — ntfy (ClusterIP, in-cluster only)
+#
+# Port 2586 = the audited unprivileged listen port (listen-http ":2586" in
+# configmap-ntfy-server.yaml; image default :80 is privileged and unusable
+# non-root — docs/solutions/base-images-ntfy.md).
+#
+# Consumers:
+#   - Traefik → ingressroute-ntfy.yaml (public ntfy.taegost.com)
+#   - Apprise → ntfy://...@ntfy.ntfy.svc.cluster.local:2586/<topic> in its
+#     config group (plan KTD7 — the in-cluster route, never the public URL).
+#     Ingress from the apprise namespace is admitted on this port only by
+#     networkpolicy-ntfy.yaml.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ntfy
+  namespace: ntfy
+spec:
+  type: ClusterIP
+  selector:
+    app: ntfy
+  ports:
+    - name: http
+      port: 2586
+      targetPort: 2586

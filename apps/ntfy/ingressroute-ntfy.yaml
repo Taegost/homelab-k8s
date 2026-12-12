@@ -1,0 +1,40 @@
+# IngressRoute — ntfy (public, ntfy.taegost.com)
+#
+# Lives in the ntfy namespace (NOT traefik): ntfy is publicly exposed with a
+# per-app certificate (certificate-ntfy.yaml) — the mealie/manyfold pattern.
+# The TLS secret is issued into this same namespace so Traefik resolves it
+# without cross-namespace secret access.
+#
+# NO Authentik middleware on this route, ever (plan KTD4.D1): ntfy serves
+# topics at arbitrary root paths — the same paths the web app loads from — so
+# there is no path split that covers the UI without also covering machine
+# traffic, and forward-auth answers non-browser clients with an SSO redirect
+# they cannot complete. ntfy's native auth is the wall: auth-default-access
+# deny-all + enable-login/require-login (configmap-ntfy-server.yaml).
+#
+# Single route on purpose (vs mealie's /api split): same reason — API and UI
+# overlap completely, so there is nothing to separate.
+#
+# default-headers (traefik namespace, cross-namespace reference) adds the
+# standard security headers — public route convention.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: ntfy
+  namespace: ntfy
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`ntfy.taegost.com`)
+      kind: Rule
+      middlewares:
+        - name: default-headers
+          namespace: traefik
+      services:
+        - name: ntfy
+          namespace: ntfy
+          port: 2586
+  tls:
+    # Issued by certificate-ntfy.yaml (this namespace).
+    secretName: ntfy-taegost-com-tls
