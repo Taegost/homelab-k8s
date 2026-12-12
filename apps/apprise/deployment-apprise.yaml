@@ -82,6 +82,17 @@ data:
         default_type text/plain;
         return 200 "OK\n";
     }
+    # Real client IP restoration (nginx realip, server level): the app's
+    # bundled nginx rate limiter keys on $binary_remote_addr, which behind
+    # Traefik is always a Traefik pod IP — without this every external client
+    # shares one 10r/s bucket and a single noisy source 429s everyone.
+    # Trust boundary is the pod CIDR itself: networkpolicy-apprise.yaml
+    # admits only traefik-namespace ingress to this pod, so only Traefik
+    # pods can reach it (Traefik already trusts 10.0.0.0/8 for
+    # X-Forwarded-For, so the address it appends is the real client).
+    set_real_ip_from 10.42.0.0/16;
+    real_ip_header X-Forwarded-For;
+    real_ip_recursive on;
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -196,7 +207,7 @@ spec:
             # per-key users) can notify but not read/modify config. Per-key
             # `user` access is then effectively `locked` for reads
             # (Authentication.effective_config_access) — notifications
-            # unaffected. NOTE for U6: with the lock on, keys created via
+            # unaffected. NOTE: with the lock on, keys created via
             # POST /auth/{key} default to `locked` when `access` is omitted —
             # create config groups with EXPLICIT `user` access.
             - name: APPRISE_CONFIG_LOCK

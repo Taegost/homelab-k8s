@@ -11,7 +11,7 @@
 # DNS-01 uses the taegost.com Route53 credentials
 # (sealedsecret-route53-credentials-taegost.yaml in apps/cert-manager/); the
 # A record for this hostname is maintained by the aws-ddns taegost updater —
-# apprise.taegost.com was pre-staged into its DOMAIN list in U3
+# apprise.taegost.com was pre-staged into its DOMAIN list
 # (apps/aws-ddns/deployment-aws-ddns-taegost.yaml).
 apiVersion: cert-manager.io/v1
 kind: Certificate

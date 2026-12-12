@@ -34,7 +34,7 @@ spec:
   # makes the ET slot above fire at ET wall-clock time.
   timeZone: "America/New_York"
   # 3/3 rather than the repo CronJob precedent's 1/1 so recent failures
-  # stay inspectable until Issue 90 adds backup-failure alerting.
+  # stay inspectable until backup-failure alerting exists.
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   # Forbid stops only the SCHEDULER from stacking a second run beside a live

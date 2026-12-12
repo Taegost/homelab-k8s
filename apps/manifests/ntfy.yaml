@@ -3,11 +3,10 @@
 # Managed by app-of-apps. Sync-wave 0 (default). CreateNamespace=true
 # handles the ntfy namespace creation on first sync.
 #
-# Scope note: this Application exists ahead of the ntfy workload on purpose —
-# it is what deploys the database provisioning resources into the postgres
-# namespace (apps/ntfy/database-ntfy.yaml + sealedsecret-ntfy-db-credentials.yaml)
-# before the Deployment lands in the next unit. Until then nothing exists in
-# the ntfy namespace itself.
+# Scope: this Application manages the complete ntfy app — the database
+# provisioning resources that land in the postgres namespace
+# (apps/ntfy/database-ntfy.yaml + sealedsecret-ntfy-db-credentials.yaml)
+# plus the ntfy-namespace workload (everything else in apps/ntfy/).
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:

@@ -10,9 +10,13 @@
 # cluster mode "not ready for production". Node-failure survival comes from
 # CNPG (the data) plus ordinary pod rescheduling (~1 min, zero data loss).
 #
-# RollingUpdate (not the repo's usual Recreate): Recreate is only required
-# for single-replica pods holding a Longhorn RWO volume — this pod mounts no
-# PVC, so rolling replacement is safe.
+# Recreate (the repo's single-replica convention): single-replica ntfy in
+# non-cluster mode delivers uncached SSE/websocket messages pod-locally.
+# RollingUpdate lets the replacement pod go Ready while the old one still
+# holds subscribers, and a Cache: no publish routed to the new pod never
+# reaches them (no DB row to replay from). Recreate exits the old process
+# first. No PVC here — Recreate is about message delivery, not volume
+# attachment.
 #
 # securityContext is from the image audit (docs/solutions/base-images-ntfy.md,
 # audited via .claude/skills/homelab-image-audit/audit.sh): alpine + static Go
@@ -43,8 +47,14 @@ metadata:
   namespace: ntfy
 spec:
   replicas: 1
+  # Recreate, not RollingUpdate: single-replica ntfy in non-cluster mode
+  # delivers uncached SSE/websocket messages pod-locally. RollingUpdate lets
+  # the replacement pod go Ready while the old one still holds subscribers,
+  # and a Cache: no publish routed to the new pod never reaches them (no DB
+  # row to replay from). Recreate exits the old process first. Also matches
+  # the repo's single-replica convention.
   strategy:
-    type: RollingUpdate
+    type: Recreate
   selector:
     matchLabels:
       app: ntfy

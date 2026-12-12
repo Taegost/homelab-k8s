@@ -13,8 +13,8 @@
 # Third limiter in the chain: the apprise image's own nginx-strict config
 # (STRICT_MODE=yes in deployment-apprise.yaml) rate-limits /notify in-pod at
 # 10r/s burst 20 per pod — a burst that defeats Traefik still hits that one.
-# Adjust Traefik's numbers only after checking the layering; a U6 test must
-# observe a deliberate 429 before close.
+# Adjust Traefik's numbers only after checking the layering; verification
+# requires observing a deliberate 429 before close.
 #
 # Note: Traefik runs as 2 replicas and rate limit state is not shared between
 # them. In practice each replica tracks independently, so a client

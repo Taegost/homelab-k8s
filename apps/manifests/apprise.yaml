@@ -3,17 +3,10 @@
 # Managed by app-of-apps. Sync-wave 0 (default). CreateNamespace=true
 # handles the apprise namespace creation on first sync.
 #
-# Order-of-operations note: the SealedSecret in apps/apprise/ ships as a
-# committed PLACEHOLDER (apps/apprise/sealedsecret-apprise.yaml header) — the
-# operator seals it (creating the apprise namespace first) BEFORE this
-# Application can produce a working Deployment; until then pods sit in
-# CreateContainerConfigError. The apprise namespace itself is created here,
-# at sync time.
-#
 # Dependency: the ntfy app (apps/manifests/ntfy.yaml) must be deployed
-# first — the apprise→ntfy publish route (KTD7) targets
+# first — the apprise→ntfy publish route targets
 # ntfy.ntfy.svc.cluster.local:2586, and networkpolicy-ntfy.yaml already
-# admits this namespace on that port (R13.D1).
+# admits this namespace on that port.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:

@@ -17,6 +17,12 @@
 #   /notify — default-headers + apprise-notify-ratelimit, NO Authentik.
 #             Sources authenticate with per-key Basic credentials; forward-auth
 #             would answer them with an SSO redirect they cannot complete.
+#   /outpost.goauthentik.io/ — authentik-server:9000, NO middlewares.
+#             Forward-auth single-application mode redirects the browser to
+#             /outpost.goauthentik.io/... on the APPLICATION host; those
+#             callback/sign-out endpoints are served by the outpost embedded
+#             in authentik-server, not by Apprise — without this route the
+#             SSO redirect 404s into Apprise. Must be reachable pre-auth.
 #   /       — default-headers + authentik (forward-auth SSO). Covers the web
 #             UI and every admin/config route. The Authentik provider for
 #             apprise.taegost.com is a MANUAL UI step (create it before
@@ -51,7 +57,20 @@ spec:
         - name: apprise
           namespace: apprise
           port: 8000
-    # Route 2 (catch-all): web UI + admin/config routes behind Authentik SSO.
+    # Route 2: Authentik embedded-outpost endpoints on the app host.
+    # Forward-auth single-application mode redirects the browser to
+    # /outpost.goauthentik.io/... on apprise.taegost.com — the callback and
+    # sign-out endpoints live on the outpost embedded in
+    # authentik-server:9000, not in Apprise; without this route the SSO
+    # redirect 404s into Apprise. No middlewares: the outpost must be
+    # reachable BEFORE authentication completes.
+    - match: Host(`apprise.taegost.com`) && PathPrefix(`/outpost.goauthentik.io/`)
+      kind: Rule
+      services:
+        - name: authentik-server
+          namespace: authentik
+          port: 9000
+    # Route 3 (catch-all): web UI + admin/config routes behind Authentik SSO.
     - match: Host(`apprise.taegost.com`)
       kind: Rule
       middlewares:
