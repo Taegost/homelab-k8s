@@ -7,9 +7,9 @@
 #
 # PLAN GOTCHA (treat as secret material): the config DB on this volume holds
 # group destination URLs and per-key credentials in PLAINTEXT. Nothing in git
-# rebuilds it — the config groups are hand-built via the UI (plan U6), so
+# rebuilds it — the config groups are hand-built via the UI, so
 # this PVC is the sole copy of that state. It is intentionally NOT backed up;
-# any future backup of it must be treated as secret (plan R8/KTD6, U6.D2).
+# any future backup of it must be treated as secret material.
 #
 # Single replica + Longhorn RWO is why the Deployment uses strategy: Recreate
 # (deployment-apprise.yaml).

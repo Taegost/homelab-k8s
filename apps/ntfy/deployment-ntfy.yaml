@@ -2,10 +2,10 @@
 #
 # ntfy v2.38.4, single replica, ALL durable state in the shared CNPG Postgres
 # cluster via NTFY_DATABASE_URL (message cache, users/ACLs/tokens, usage
-# counters) — there is NO PVC and NO fsGroup anywhere in this pod (plan KTD1;
-# a fresh database rebuilds auth state from the SealedSecret env, KTD2).
+# counters) — there is NO PVC and NO fsGroup anywhere in this pod; a fresh
+# database rebuilds auth state from the SealedSecret env.
 #
-# Single replica on purpose (KTD3): without the experimental cluster mesh,
+# Single replica on purpose: without the experimental cluster mesh,
 # subscriber fan-out and rate-limit buckets are per-pod, and upstream calls
 # cluster mode "not ready for production". Node-failure survival comes from
 # CNPG (the data) plus ordinary pod rescheduling (~1 min, zero data loss).
@@ -23,7 +23,7 @@
 # GOTCHA (DB-blind readiness): /v1/health and /v1/ready are auth-exempt but do
 # NOT check Postgres (without clustering). A PG outage leaves the pod Ready
 # while every publish fails. Accepted for the homelab; the ntfy_db_up metric
-# is what would catch it if monitoring lands (plan Risks section).
+# is what would catch it if monitoring lands.
 #
 # GOTCHA (schema upgrades are one-way): ntfy runs PG migrations before
 # serving; newer schemas refuse older binaries and downgrades are unsupported.
@@ -34,9 +34,8 @@
 #
 # Dependencies: sealedsecret-ntfy.yaml (this dir, wave -1) must be sealed and
 # synced first — until then pods sit in CreateContainerConfigError. The ntfy
-# database + role come from U2 (database-ntfy.yaml + the postgres-ns
-# db-credentials secret).
-# Plan: docs/plans/2026-12-11-001-feat-ntfy-apprise-notification-hub-plan.md
+# database + role come from apps/ntfy/database-ntfy.yaml and the postgres-ns
+# db-credentials secret.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -74,7 +73,7 @@ spec:
           env:
             # Declarative users (taegost admin + apprise), format
             # "<username>:<bcrypt-hash>:<role>,..." — single source of truth
-            # for auth state (KTD2). Source: sealedsecret-ntfy.yaml.
+            # for auth state. Source: sealedsecret-ntfy.yaml.
             - name: NTFY_AUTH_USERS
               valueFrom:
                 secretKeyRef:
@@ -89,7 +88,7 @@ spec:
             # postgres://ntfy:...@postgres-rw.postgres.svc.cluster.local:5432/ntfy
             # — DIRECT to the primary, bypassing the PgBouncer pooler: ntfy
             # keeps a long-lived connection pool and the pooler's transaction
-            # mode with pgx prepared statements is unverified (KTD1).
+            # mode with pgx prepared statements is unverified.
             - name: NTFY_DATABASE_URL
               valueFrom:
                 secretKeyRef:

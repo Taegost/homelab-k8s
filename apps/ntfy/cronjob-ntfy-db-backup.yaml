@@ -10,14 +10,14 @@
 # Connects to the CNPG replica service (postgres-ro) — never the PgBouncer
 # pooler, which is incompatible with pg_dump's snapshot synchronization.
 # (ntfy itself connects to postgres-rw instead — the exceptions are different
-# reasons: pg_dump for backups, long-lived pool + pgx for the app, KTD1.)
+# reasons: pg_dump for backups, long-lived pool + pgx for the app.)
 #
 # Deploys to the postgres namespace (explicit below — NOT this app's
 # namespace) so the job can read the app's existing db-credentials Secret
 # there; credentials are never duplicated out of postgres. The file lives
 # in the app dir so all of the app's manifests stay in one place.
 #
-# Runs nightly at 04:30 America/New_York (plan SWI.D1: the 04:15 slot was
+# Runs nightly at 04:30 America/New_York (the 04:15 slot was
 # taken by honcho; 04:30 deliberately shares its slot with librechat's
 # MongoDB dump — different engine and target, overlap accepted; a fleet-wide
 # stagger revisit has its own issue). The slot is outside 02:00–02:59 ET:
@@ -88,8 +88,8 @@ spec:
                   value: "America/New_York"
               # Keys username/password — the script maps them to
               # PGUSER/PGPASSWORD. The Secret lives in postgres (see header);
-              # it is the same pair U2 provisioned for the CNPG managed role
-              # (apps/ntfy/sealedsecret-ntfy-db-credentials.yaml). The app's
+              # it is the same pair the CNPG managed role was provisioned
+              # from (apps/ntfy/sealedsecret-ntfy-db-credentials.yaml). The app's
               # OWN ntfy-namespace secret (sealedsecret-ntfy.yaml) carries the
               # password only inside its database_url — it is not readable
               # from this namespace.

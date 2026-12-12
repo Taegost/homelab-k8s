@@ -5,7 +5,7 @@
 # The TLS secret is issued into this same namespace so Traefik resolves it
 # without cross-namespace secret access.
 #
-# NO Authentik middleware on this route, ever (plan KTD4.D1): ntfy serves
+# NO Authentik middleware on this route, ever: ntfy serves
 # topics at arbitrary root paths — the same paths the web app loads from — so
 # there is no path split that covers the UI without also covering machine
 # traffic, and forward-auth answers non-browser clients with an SSO redirect

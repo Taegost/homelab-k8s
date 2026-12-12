@@ -168,15 +168,13 @@ spec:
         connectionLimit: -1
         passwordSecret:
           name: honcho-db-credentials
-      # ntfy — notification hub (ntfy.taegost.com), from the ntfy + Apprise
-      # notification hub plan. Database created by
+      # ntfy — notification hub (ntfy.taegost.com). Database created by
       # apps/ntfy/database-ntfy.yaml; the role password comes from
       # apps/ntfy/sealedsecret-ntfy-db-credentials.yaml (postgres namespace).
       # Uses postgres-rw (direct, bypasses PgBouncer): ntfy keeps a long-lived
       # connection pool and its pgx driver uses prepared statements — both
-      # incompatible with transaction-mode pooling (plan KTD1; the runbook's
-      # direct-connection exception list gains ntfy's case in the docs unit of
-      # docs/plans/2026-12-11-001-feat-ntfy-apprise-notification-hub-plan.md).
+      # incompatible with transaction-mode pooling. Listed in the
+      # direct-connection exception table of docs/postgres-runbooks.md.
       - name: ntfy
         login: true
         superuser: false

@@ -1,7 +1,7 @@
-# NetworkPolicy — ntfy (plan R13 + R13.D1)
+# NetworkPolicy — ntfy
 #
 # Ingress: Traefik (public ntfy.taegost.com traffic) plus the apprise
-# namespace (the Apprise→ntfy in-cluster notification route, KTD7) — both on
+# namespace (the Apprise→ntfy in-cluster notification route) — both on
 # the ntfy service port ONLY (2586). The apprise admission exists for exactly
 # one flow: Apprise's config group publishes via
 # ntfy://...@ntfy.ntfy.svc.cluster.local:2586/<topic>.
@@ -36,7 +36,7 @@ spec:
       ports:
         - protocol: TCP
           port: 2586
-    # Apprise namespace — Apprise→ntfy publish route (KTD7 / R13.D1).
+    # Apprise namespace — Apprise→ntfy publish route.
     # Namespace-scoped on purpose: any apprise pod may publish on 2586;
     # credential enforcement stays ntfy's job (apprise token, write-only ACL).
     - from:
@@ -60,7 +60,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # Shared CNPG cluster (postgres-rw) — all durable state (KTD1)
+    # Shared CNPG cluster (postgres-rw) — all durable state
     - to:
         - namespaceSelector:
             matchLabels:

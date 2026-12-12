@@ -13,14 +13,14 @@
 # break. Same split pattern as prowlarr's /api route
 # (apps/arr-stack/prowlarr/ingressroute-prowlarr.yaml).
 #
-# The split (plan R9/KTD4):
+# The split:
 #   /notify — default-headers + apprise-notify-ratelimit, NO Authentik.
 #             Sources authenticate with per-key Basic credentials; forward-auth
 #             would answer them with an SSO redirect they cannot complete.
 #   /       — default-headers + authentik (forward-auth SSO). Covers the web
 #             UI and every admin/config route. The Authentik provider for
-#             apprise.taegost.com is a MANUAL UI step (plan U6, sequenced
-#             before Apprise verification) — until it exists this route fails
+#             apprise.taegost.com is a MANUAL UI step (create it before
+#             Apprise verification) — until it exists this route fails
 #             forward-auth; that is expected, not a bug.
 #
 # kubelet probes never touch this route (they hit the pod directly on 8000,

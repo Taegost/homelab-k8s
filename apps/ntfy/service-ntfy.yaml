@@ -7,7 +7,7 @@
 # Consumers:
 #   - Traefik → ingressroute-ntfy.yaml (public ntfy.taegost.com)
 #   - Apprise → ntfy://...@ntfy.ntfy.svc.cluster.local:2586/<topic> in its
-#     config group (plan KTD7 — the in-cluster route, never the public URL).
+#     config group (the in-cluster route, never the public URL).
 #     Ingress from the apprise namespace is admitted on this port only by
 #     networkpolicy-ntfy.yaml.
 apiVersion: v1

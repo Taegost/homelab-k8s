@@ -1,4 +1,4 @@
-# NetworkPolicy — apprise (plan R13)
+# NetworkPolicy — apprise
 #
 # Ingress: Traefik only (both public routes on ingressroute-apprise.yaml hit
 # this pod through Traefik; kubelet probes are node-local and unaffected) on
@@ -7,7 +7,7 @@
 # Egress: kube-dns + the ntfy namespace on TCP 2586 ONLY. That one flow is
 # the entire point of this deployment: the Apprise config group publishes
 # notifications via ntfy://...@ntfy.ntfy.svc.cluster.local:2586/<topic>
-# (plan KTD7). No internet, no Postgres, nothing else — APPRISE_ALLOW_SERVICES
+# (the in-cluster route). No internet, no Postgres, nothing else — APPRISE_ALLOW_SERVICES
 # =ntfy and APPRISE_ATTACH_SIZE=0 (deployment-apprise.yaml) mean the app
 # needs no other destination.
 #
@@ -21,7 +21,7 @@
 # kubernetes.io/metadata.name is auto-set on every namespace, so the selector
 # matches from the namespace's first moment. The mirror admission already
 # exists on the ntfy side (networkpolicy-ntfy.yaml admits this namespace on
-# 2586, plan R13.D1).
+# 2586).
 #
 # Structure reference: apps/fastcrw/networkpolicy-fastcrw.yaml (egress shape,
 # minus its internet block — apprise gets none)
@@ -60,7 +60,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # ntfy namespace — the Apprise→ntfy publish route (KTD7). Port-scoped to
+    # ntfy namespace — the Apprise→ntfy publish route. Port-scoped to
     # ntfy's service port; credential enforcement stays ntfy's job (apprise
     # user, write-only ACL on the target topic).
     - to:

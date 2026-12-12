@@ -4,7 +4,7 @@
 # ingressroute-apprise.yaml — the one machine-facing route that carries
 # credentials but no SSO, so abuse protection must come from the proxy layer.
 #
-# Sizing (plan Risks: "rate-limit double stack"): the limit sits comfortably
+# Sizing (rate-limit double stack): the limit sits comfortably
 # ABOVE ntfy's visitor-request-limit defaults (60 burst, replenish 1 per 5s
 # ≈ 12/s sustained) so Traefik only stops floods and ntfy's own per-visitor
 # limits remain the fine-grained control underneath:
