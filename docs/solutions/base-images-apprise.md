@@ -117,7 +117,7 @@ required of any kind.
 - Dockerfile at tag v2.4.0 — github.com/caronc/apprise-api: `FROM
   python:3.14-slim`, apt nginx, pip gunicorn+supervisor, `touch
   /etc/nginx/server-override.conf /etc/nginx/location-override.conf`,
-  `chmod 1777 /tmp/apprise`, `EXPOSE 800`,
+  `chmod 1777 /tmp/apprise`, `EXPOSE 8000`,
   `CMD ["/opt/apprise/webapp/supervisord-startup"]`
 - `apprise_api/etc/nginx-strict.conf` + `supervisord.conf` +
   `supervisord-startup` at v2.4.0 — /tmp relocation, unix socket, strict-mode

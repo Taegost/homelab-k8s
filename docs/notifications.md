@@ -255,8 +255,10 @@ user password or a token:
 
 1. Edit the plaintext secret (`secret-ntfy.yaml`) — new bcrypt hash
    (`ntfy user hash`) or new token (`ntfy token generate`).
-2. Re-seal (single line, placeholders in git are underscores only):
-   `kubeseal --controller-namespace sealed-secrets --format yaml < secret-ntfy.yaml > sealedsecret-ntfy.yaml`
+2. Re-seal (single line, placeholders in git are underscores only; run from
+   the repo root — kubeseal defaults to the controller's `kube-system`
+   namespace):
+   `kubeseal --format yaml < apps/ntfy/secret-ntfy.yaml > apps/ntfy/sealedsecret-ntfy.yaml`
 3. Commit, push, wait for the ArgoCD sync of the `ntfy` app.
 4. `kubectl rollout restart deployment ntfy -n ntfy` — declarative auth
    reconciles at startup, subscribed clients just re-login with the new
@@ -440,6 +442,19 @@ KEY_USER="test-key-user"
 KEY_PASS="test-key-password"
 ```
 
+First boot — confirm declarative provisioning actually ran (users/tokens
+created; a malformed `NTFY_AUTH_USERS`/`NTFY_AUTH_TOKENS` list or a breach
+of the 60-tokens-per-user cap surfaces here, at startup, not at login):
+
+```bash
+kubectl logs deployment/ntfy -n ntfy | grep -iE 'user|token|provision|error'
+# Expect lines naming each provisioned user (taegost, apprise) and the
+# auth_tokens entries; no parse errors. If provisioning failed, ntfy
+# serves with an empty user manager under deny-all — everything 403s —
+# so this log check is the fastest way to tell "auth broken" from
+# "auth working and correctly denying you".
+```
+
 Anonymous traffic is dead on arrival:
 
 ```bash
@@ -500,6 +515,23 @@ curl -s -o - -w '\nHTTP %{http_code}\n' \
 # limit. Any message strictly larger than 4096 bytes is rejected; the
 # Apprise path accepts up to 7800, so 4097–7800 byte bodies reach ntfy
 # and die here (see "The 4096-byte message limit" above).
+rm /tmp/oversize.txt
+```
+
+The same ceiling through the Apprise route (U6's promised end-to-end
+failure shape — Apprise's 7800-byte plugin limit waves the body through,
+ntfy's 4K ceiling rejects it):
+
+```bash
+head -c 5000 /dev/zero | tr '\0' 'a' > /tmp/oversize.txt
+curl -s -o - -w '\nHTTP %{http_code}\n' \
+  -u "$KEY_USER:$KEY_PASS" \
+  --data-binary @/tmp/oversize.txt "$APPRISE_HOST/notify/$KEY"
+# curl reports the Apprise-side response (typically 200-with-failure-body
+# or a 4xx/5xx carrying the upstream ntfy error — record whichever shape
+# the deployed pair produces here); the notification does NOT arrive on
+# the subscribed client. The exact shape is the deliverable: it is what
+# a source sending a >4K body through Apprise will see in its logs.
 rm /tmp/oversize.txt
 ```
 
