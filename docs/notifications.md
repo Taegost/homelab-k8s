@@ -204,8 +204,11 @@ catch-all route fails forward-auth and the admin UI is unreachable; the
 1. Log into the Authentik admin interface.
 2. **Applications → Providers → Create.** Type: **Proxy Provider**,
    mode **Forward auth (single application)**. Name: `apprise`.
-   External host: `https://apprise.taegost.com`. Authentication flow: the
-   same one the other forward-auth apps use.
+   External host: `https://apprise.taegost.com`. Internal host:
+   `http://apprise.apprise.svc.cluster.local:8000` — in forward-auth mode
+   the outpost never proxies to it (Traefik routes the traffic), but set
+   the real in-cluster backend anyway. Authentication flow: the same one
+   the other forward-auth apps use.
 3. **Applications → Applications → Create.** Name: `Apprise`, slug:
    `apprise`, provider: the one just created.
 4. Assign the application to the embedded outpost: **Applications →
