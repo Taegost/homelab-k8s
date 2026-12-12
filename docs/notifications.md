@@ -69,7 +69,7 @@ issue #105).
 
 | Component | Detail |
 | --------- | ------ |
-| ntfy | `binwiederhier/ntfy:v2.38.4`, 1 replica (RollingUpdate), no PVC, namespace `ntfy` |
+| ntfy | `binwiederhier/ntfy:v2.38.4`, 1 replica (**Recreate** — uncached SSE delivery is pod-local), no PVC, namespace `ntfy` |
 | ntfy listen port | `:2586` (unprivileged — the pod runs as UID 1000, non-root) |
 | ntfy state | CNPG database `ntfy` via `NTFY_DATABASE_URL` — message cache (12h), users, tokens, ACLs. Direct connection to `postgres-rw`, bypasses PgBouncer (see [postgres-runbooks.md](postgres-runbooks.md)) |
 | ntfy auth | `auth-default-access: deny-all`, login required, signup disabled, `behind-proxy: true` |
@@ -150,8 +150,7 @@ git and is reconciled into the database at pod startup.
 
 - Users: `NTFY_AUTH_USERS` env (SealedSecret `ntfy` in namespace `ntfy`,
   key `auth_users`), format `<username>:<bcrypt-hash>:<role>`. Hashes via
-  `ntfy user hash`, tokens via `ntfy token generate` — see the header of
-  `apps/ntfy/sealedsecret-ntfy.yaml` for the exact recipe. Neither needs
+  `ntfy user hash`, tokens via `ntfy token generate`. Neither needs
   ntfy installed locally — the pinned container provides both commands
   one-off (interactive, for password prompts):
   `docker run --rm -it binwiederhier/ntfy:v2.38.4 user hash` and
@@ -209,9 +208,11 @@ catch-all route fails forward-auth and the admin UI is unreachable; the
    same one the other forward-auth apps use.
 3. **Applications → Applications → Create.** Name: `Apprise`, slug:
    `apprise`, provider: the one just created.
-4. No outpost deployment is needed — the Traefik middleware
-   (`apps/traefik/middlewares/middleware-authentik.yaml`) points at the
-   embedded outpost on `authentik-server.authentik.svc:9000`.
+4. Assign the application to the embedded outpost: **Applications →
+   Outposts → edit the embedded outpost → select Apprise under
+   Applications.** No outpost deployment is needed — the Traefik
+   middleware (`apps/traefik/middlewares/middleware-authentik.yaml`)
+   points at the embedded outpost on `authentik-server.authentik.svc:9000`.
 5. Verify: a fresh browser session hitting
    `https://apprise.taegost.com/` redirects to Authentik, and after SSO
    the Apprise UI prompts for its own admin login (the `APPRISE_USER` /
@@ -233,18 +234,31 @@ credentials in `user` access mode**:
    `ntfy://<apprise-user>:<apprise-password>@ntfy.ntfy.svc.cluster.local:2586/<topic>`
    — plain `ntfy://`, **never `ntfys://`** (in-cluster TLS to the pod
    fails), port `2586`.
-3. Open the key's **Authentication** panel and set access mode **`user`**
+3. **Tag the destination URL** — with the topic name as the tag. With
+   `APPRISE_CONFIG_LOCK=yes`, every per-key `/notify/<key>` call must
+   name a specific tag: a tagless POST returns HTTP 400 ("A specific tag
+   other than 'all' is required for this configuration"). The tag is
+   attached to the saved config, not the client — in the config editor
+   the entry reads:
+   ```yaml
+   urls:
+     - ntfy://<apprise-user>:<apprise-password>@ntfy.ntfy.svc.cluster.local:2586/<topic>:
+         tag: <topic>
+   ```
+   Using the topic name keeps the client payload self-describing
+   (`"tag": "apprise-test"` for the apprise-test topic).
+4. Open the key's **Authentication** panel and set access mode **`user`**
    with an explicit username + password for the source. With
    `APPRISE_CONFIG_LOCK=yes`, keys created via `POST /auth/{key}` default
    to `locked` when `access` is omitted — always set `user` explicitly.
-4. If the destination topic is new, add its `auth-access` ACL entry for
+5. If the destination topic is new, add its `auth-access` ACL entry for
    the `apprise` user (write-only) in
    `configmap-ntfy-server.yaml` **and restart ntfy** first — otherwise
    every notification from the group fails at the hub with 403.
-5. Hand the source the key name and the per-key Basic pair. It posts to
-   `https://apprise.taegost.com/notify/<key>` and nothing else; the
-   payload never carries destination URLs (`APPRISE_STATELESS_MODE=disabled`
-   rejects them).
+6. Hand the source the key name, the per-key Basic pair, and the tag. It
+   posts to `https://apprise.taegost.com/notify/<key>` and nothing else;
+   every payload carries the tag and never carries destination URLs
+   (`APPRISE_STATELESS_MODE=disabled` rejects them).
 
 The group and its credentials live only on the `/config` PVC — nothing
 in git can rebuild it (see the security model). Re-creating a group after
@@ -302,7 +316,7 @@ the restart, not a problem.
 `POST /move/{KEY}` relocates a config group — configuration, credentials,
 and access mode — to a fresh Config ID. That is the rotation primitive:
 
-1. `curl -u <admin-user>:<admin-password> -d '{"to": "<key>-2"}' https://apprise.taegost.com/move/<key>`
+1. `curl -u <admin-user>:<admin-password> -H 'Content-Type: application/json' -d '{"to": "<key>-2"}' https://apprise.taegost.com/move/<key>` — the JSON body is only parsed as JSON with this header; without it the payload reads as a form field that isn't there.
 2. Set a new password on the new key (`POST /auth/<key>-2`, admin
    credentials), hand it to the source.
 3. Delete the old key (`POST /del/<key>` with admin credentials).
@@ -331,31 +345,48 @@ the `users` table alone — the interesting rows are messages.
 Same discipline as the honcho worked example in postgres-backups.md,
 adapted for ntfy:
 
-1. **Scale ntfy to zero** so nothing writes or subscribes while the
+1. **Pause ArgoCD auto-sync — two layers, the root app first.** The ntfy
+   Application runs `automated: prune + selfHeal`, and the root
+   `app-of-apps` Application (resource name `root`) self-heals the
+   Application manifests themselves — leave either running and the
+   scaled-down replica comes back mid-swap (the parent re-applies the
+   child's sync policy within its ~3 min reconciliation interval). `root`
+   is a bootstrap artifact, not ArgoCD-managed, so its patch sticks; while
+   paused no Application manifests sync from git:
+   `kubectl patch application root -n argocd --type merge -p '{"spec":{"syncPolicy":{"automated":null}}}'`
+   `kubectl patch application ntfy -n argocd --type merge -p '{"spec":{"syncPolicy":{"automated":null}}}'`
+   (UI equivalent: Applications → root → App Details → disable
+   auto-sync, then the same on ntfy.)
+2. **Scale ntfy to zero** so nothing writes or subscribes while the
    database is swapped:
    `kubectl scale deployment ntfy -n ntfy --replicas=0`
-2. **Create a scratch database owned by the `ntfy` role**
+3. **Create a scratch database owned by the `ntfy` role**
    (as the postgres superuser, via a `postgres:18.3` pod against
    `postgres-rw` — full commands in postgres-backups.md):
    `CREATE DATABASE ntfy_restore OWNER ntfy;`
-3. **`pg_restore` into the scratch** with the `ntfy` role credentials
+4. **`pg_restore` into the scratch** with the `ntfy` role credentials
    (`ntfy-db-credentials` secret, namespace `postgres`). No extension
    pre-creation is needed — ntfy's schema is plain tables, unlike honcho.
-4. **Verify the scratch:** compare the table inventory and row counts
+5. **Verify the scratch:** compare the table inventory and row counts
    against the *live* `ntfy` database (it still exists — you are
    replacing it because it is corrupt or wrong, so it is the reference).
    Spot-check recent `messages` rows against what clients should have.
    **If anything looks wrong, drop the scratch and stop — the live
    database is untouched.**
-5. **Promote:** with ntfy still at 0 replicas, drop the live database and
+6. **Promote:** with ntfy still at 0 replicas, drop the live database and
    rename the scratch into place
    (`DROP DATABASE ntfy;` then
    `ALTER DATABASE ntfy_restore RENAME TO ntfy;` — run both against the
    `postgres` maintenance database, not against `ntfy` itself).
-6. **Scale up:** `kubectl scale deployment ntfy -n ntfy --replicas=1`.
+7. **Scale up:** `kubectl scale deployment ntfy -n ntfy --replicas=1`.
    On startup, declarative auth reconciles users/tokens/ACLs from env
    automatically; the cache window holds whatever the dump held (up to
    12h of messages).
+8. **Resume ArgoCD auto-sync** once the pod is Ready and serving — same
+   two Applications, git values restored (ntfy first, then the root;
+   the root's self-heal converges any residual drift after that):
+   `kubectl patch application ntfy -n argocd --type merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true,"selfHeal":true}}}}'`
+   `kubectl patch application root -n argocd --type merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true,"selfHeal":true}}}}'`
 
 ## The 4096-byte message limit
 
@@ -524,15 +555,20 @@ curl -s -o - -w '\nHTTP %{http_code}\n' \
 rm /tmp/oversize.txt
 ```
 
-The same ceiling through the Apprise route (U6's promised end-to-end
-failure shape — Apprise's 7800-byte plugin limit waves the body through,
+The same ceiling through the Apprise route (the end-to-end failure
+shape — Apprise's 7800-byte plugin limit waves the body through,
 ntfy's 4K ceiling rejects it):
 
 ```bash
 head -c 5000 /dev/zero | tr '\0' 'a' > /tmp/oversize.txt
 curl -s -o - -w '\nHTTP %{http_code}\n' \
   -u "$KEY_USER:$KEY_PASS" \
-  --data-binary @/tmp/oversize.txt "$APPRISE_HOST/notify/$KEY"
+  -H 'Content-Type: text/plain' \
+  --data-binary @/tmp/oversize.txt "$APPRISE_HOST/notify/$KEY?tag=$TOPIC"
+# The Content-Type makes the raw file the message body — without it curl
+# posts form-encoded data, there is no body field, and the size never
+# gets tested. The ?tag= satisfies the config-lock tag requirement (a
+# 400 would otherwise mean "missing tag", not "oversize").
 # curl reports the Apprise-side response (typically 200-with-failure-body
 # or a 4xx/5xx carrying the upstream ntfy error — record whichever shape
 # the deployed pair produces here); the notification does NOT arrive on
@@ -546,23 +582,32 @@ The Apprise API surface (`/notify/{key}`, per-key Basic):
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' \
   -u "$KEY_USER:$KEY_PASS" \
-  -d "body=e2e test notification" "$APPRISE_HOST/notify/$KEY"
+  -d "body=e2e test notification" -d "tag=$TOPIC" "$APPRISE_HOST/notify/$KEY"
 # 200  (and the notification lands on the apprise-test topic — subscribed
 #       client receives it)
 
 curl -s -o /dev/null -w '%{http_code}\n' \
   -u "$KEY_USER:wrong-password" \
-  -d "body=should fail" "$APPRISE_HOST/notify/$KEY"
+  -d "body=should fail" -d "tag=$TOPIC" "$APPRISE_HOST/notify/$KEY"
 # 401
 
-# Burst: ~120 in-flight requests ride the Traefik burst, then 429s appear
-# (the middleware allows 1200/min average, burst 120, per Traefik pod):
-for i in $(seq 1 200); do
+# Burst: ~400 in-flight requests. The edge middleware allows 1200/min
+# average, burst 120 — evaluated per Traefik pod, and there are 2, so the
+# burst has to exceed ~240 concurrent to trip it. The in-pod nginx
+# limiter (10 req/s, burst 20) trips first and also 429s:
+for i in $(seq 1 400); do
   curl -s -o /dev/null -w '%{http_code}\n' \
     -u "$KEY_USER:$KEY_PASS" \
-    -d "body=burst $i" "$APPRISE_HOST/notify/$KEY" &
+    -d "body=burst $i" -d "tag=$TOPIC" "$APPRISE_HOST/notify/$KEY" &
 done | sort | uniq -c; wait
-# Mostly 200, then a block of 429 — the 429s prove the edge rate limit.
+# Mostly 200, then a block of 429. A 429 alone does not say WHICH limiter
+# answered — attribute it by re-running one burst request with -si while
+# the 429s are still flowing and reading the response headers:
+#   - `Retry-After: 60` + `Cache-Control: no-store` + a JSON/text error
+#     body = the in-pod nginx limiter (apprise's own 429 page).
+#   - Plain-text body ("Too Many Requests" or "No bursty traffic
+#     allowed", `X-Retry-In` when present, no Cache-Control) = the
+#     Traefik edge middleware — the one this test exists to observe.
 
 # Stateless publishing is disabled — the payload must never carry URLs:
 curl -s -o /dev/null -w '%{http_code}\n' \

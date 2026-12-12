@@ -206,8 +206,13 @@ spec:
             # Locks configuration content: non-admin callers (including
             # per-key users) can notify but not read/modify config. Per-key
             # `user` access is then effectively `locked` for reads
-            # (Authentication.effective_config_access) — notifications
-            # unaffected. NOTE: with the lock on, keys created via
+            # (Authentication.effective_config_access). Notifications are
+            # affected too: /notify/{key} must carry a specific tag —
+            # tagless calls get 400 "A specific tag other than 'all' is
+            # required" (StatefulNotifyView). Tag each config's destination
+            # URL at creation and send "tag" in every notify payload
+            # (docs/notifications.md §Creating a config group).
+            # NOTE: with the lock on, keys created via
             # POST /auth/{key} default to `locked` when `access` is omitted —
             # create config groups with EXPLICIT `user` access.
             - name: APPRISE_CONFIG_LOCK
