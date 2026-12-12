@@ -1,0 +1,34 @@
+# ArgoCD Application — ntfy notification hub
+#
+# Managed by app-of-apps. Sync-wave 0 (default). CreateNamespace=true
+# handles the ntfy namespace creation on first sync.
+#
+# Scope note: this Application exists ahead of the ntfy workload on purpose —
+# it is what deploys the database provisioning resources into the postgres
+# namespace (apps/ntfy/database-ntfy.yaml + sealedsecret-ntfy-db-credentials.yaml)
+# before the Deployment lands in the next unit. Until then nothing exists in
+# the ntfy namespace itself.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ntfy
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/Taegost/homelab-k8s
+    targetRevision: HEAD
+    path: apps/ntfy
+    directory:
+      recurse: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: ntfy
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

@@ -1,0 +1,22 @@
+# Database CRD — creates the ntfy database and assigns ntfy as owner.
+# The ntfy role is declared in apps/postgres/cluster-postgres.yaml under
+# spec.managed.roles; the role's password comes from
+# apps/ntfy/sealedsecret-ntfy-db-credentials.yaml (postgres namespace).
+#
+# ntfy keeps ALL of its durable state in this database via its database-url
+# (message cache, users/ACLs/tokens, usage counters) — there is no PVC and
+# no SQLite anywhere in apps/ntfy/. Setting cache-file/auth-file alongside
+# database-url is a fatal startup error in ntfy; the Deployment's config
+# must not contain them.
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: ntfy
+  namespace: postgres
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  name: ntfy
+  owner: ntfy
+  cluster:
+    name: postgres
