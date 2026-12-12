@@ -95,6 +95,7 @@ Before implementing any change, read the relevant documentation first:
 - **DNS or networking issues** → `docs/troubleshooting.md`
 - **Storage utilisation or trim jobs** → `docs/storage.md`
 - **External service routing** → `apps/traefik/external/README.md`
+- **New hostname on the websecure entrypoint (public or internal)** → add it to the zone's aws-ddns `DOMAIN` list — see "Public DNS (aws-ddns)" under Certificates
 - **n8n HA migration (S3, queue mode, custom nodes)** → `docs/n8n-ha-migration.md`
 - **ArgoCD HA migration** → `docs/argocd-ha-migration.md`
 
@@ -106,9 +107,9 @@ Do not assume context is current. Read the actual files.
 
 A git pre-commit hook at `.githooks/pre-commit` runs the full validation
 suite automatically. It fires on every commit that touches `.yaml` or `.yml`
-files, any `tests/` harness, or either content-selecting check script
-(`cronjob-schedule-check.sh`, `db-version-pin-check.sh`). The hook
-blocks the commit if any check fails.
+files, any `tests/` harness, or one of the three content-selecting check
+scripts (`cronjob-schedule-check.sh`, `db-version-pin-check.sh`,
+`ingressroute-check.sh`). The hook blocks the commit if any check fails.
 
 **One-time setup (per clone):**
 ```bash
@@ -133,7 +134,7 @@ The hook runs these checks (scripts at `.claude/skills/homelab-validate/scripts/
 | SMB iocharset | `smb-iocharset-check.sh` | SMB StorageClass/PV missing `iocharset=utf8` in mountOptions |
 | CronJob / Backup schedule | `cronjob-schedule-check.sh` | CronJob or Backup CR scheduled inside the 02:00–02:59 ET DST spring-forward dead hour — Kubernetes silently skips that fire once a year (hourly jobs and absent `timeZone` warn, non-blocking). Backup CRs (which the operator reconciles into CronJobs) are read at the nested `spec.schedule.cron` + `spec.timeZone`; identical FAIL/WARN rules for both kinds, and a change to either kind re-validates the whole `apps/` CronJob/Backup fleet |
 | DB version pin | `db-version-pin-check.sh` | Backup CronJob image tag not exactly matching its engine's cluster pin — percona-image CronJobs pair against the PSMDB `perconaservermongodb-mongodb.yaml` `image`, CNPG/postgres-image CronJobs against the CNPG `cluster-postgres.yaml` `imageName` (a pg_dump/mongodump older than the server major breaks every nightly dump with no alerting; unknown image prefixes fail rather than skip) |
-| Repo test suite | `tests/test-db-backup.sh`, `tests/test-sealed-secrets-key-export.sh`, `tests/test-mariadb-backup-verify.sh`, `tests/test-mongodb-backup.sh`, `tests/test-cronjob-schedule-check.sh`, `tests/test-db-version-pin-check.sh` (live in the repo `tests/` dir; all six re-run together as one suite) | Behavior regressions in the nightly pg_dump script (`MAX_BACKUPS`/`MIN_DUMP_BYTES` guard matrix, atomic publish — failures before publication leave no `*.dump` (a SIGKILL strands only the hidden temp), size floor, prune failure keeps tonight's published dump), the SealedSecrets key-export script (`MAX_EXPORTS` guard matrix, zero-match/403/self-certification failure paths publish nothing, atomic key-before-checksum publish ordering, prune matrix at retention 3, sha256sum failure reddens before publish — the empty-hash green-job bug class), the MariaDB backup verify script (guard matrix: missing/truncated/undersized/stale dump detection, newest-file selection, leading-zero env rejection with the bare-0 floor-disabled default, read-only posture), the MongoDB backup script (env/charset guard matrices incl. the alphanumeric password allowlist, atomic publish + prune + orphan sweep, stderr redaction, mongodump argv contract), the CronJob/Backup dead-hour check (hour-expansion matrix incl. wraparound ranges, FAIL/WARN severity boundaries, `US/Eastern` alias, Backup nested `spec.schedule.cron` shape), or the version-pin check (exact per-engine lockstep — CNPG CronJobs vs `cluster-postgres.yaml` `imageName`, percona CronJobs vs `perconaservermongodb-mongodb.yaml` `image` — digest-pin rejection, pairwise mode without an engine's cluster manifest, unknown-engine rejection) |
+| Repo test suite | `tests/test-db-backup.sh`, `tests/test-sealed-secrets-key-export.sh`, `tests/test-mariadb-backup-verify.sh`, `tests/test-mongodb-backup.sh`, `tests/test-cronjob-schedule-check.sh`, `tests/test-db-version-pin-check.sh`, `tests/test-ingressroute-check.sh` (live in the repo `tests/` dir; all seven re-run together as one suite) | Behavior regressions in the nightly pg_dump script (`MAX_BACKUPS`/`MIN_DUMP_BYTES` guard matrix, atomic publish — failures before publication leave no `*.dump` (a SIGKILL strands only the hidden temp), size floor, prune failure keeps tonight's published dump), the SealedSecrets key-export script (`MAX_EXPORTS` guard matrix, zero-match/403/self-certification failure paths publish nothing, atomic key-before-checksum publish ordering, prune matrix at retention 3, sha256sum failure reddens before publish — the empty-hash green-job bug class), the MariaDB backup verify script (guard matrix: missing/truncated/undersized/stale dump detection, newest-file selection, leading-zero env rejection with the bare-0 floor-disabled default, read-only posture), the MongoDB backup script (env/charset guard matrices incl. the alphanumeric password allowlist, atomic publish + prune + orphan sweep, stderr redaction, mongodump argv contract), the CronJob/Backup dead-hour check (hour-expansion matrix incl. wraparound ranges, FAIL/WARN severity boundaries, `US/Eastern` alias, Backup nested `spec.schedule.cron` shape), the version-pin check (exact per-engine lockstep — CNPG CronJobs vs `cluster-postgres.yaml` `imageName`, percona CronJobs vs `perconaservermongodb-mongodb.yaml` `image` — digest-pin rejection, pairwise mode without an engine's cluster manifest, unknown-engine rejection), or the IngressRoute consistency check (internal-route classification by the route's own `metadata.namespace` — public app-ns routes referencing traefik-ns middlewares must pass, the mealie/ntfy pattern; traefik-ns routes still require `default-whitelist`; bare-whitelist public routes still fail) |
 
 The same suite can be invoked manually: `/homelab-validate`
 
@@ -145,10 +146,10 @@ conditionally — they only fire when `ingressroute`, `persistentvolumeclaim`,
 or any backup script ConfigMap (`configmap-db-backup-script.yaml`,
 `configmap-sealed-secrets-key-export.yaml`,
 `configmap-mariadb-backup-verify-script.yaml`,
-`configmap-mongodb-backup-script.yaml`) / any `tests/` harness / either
+`configmap-mongodb-backup-script.yaml`) / any `tests/` harness / any
 covered check script (`cronjob-schedule-check.sh`,
-`db-version-pin-check.sh`) are staged. Staging any of the test-suite
-triggers re-runs all six harnesses (`tests/test-*.sh`) together, not just
+`db-version-pin-check.sh`, `ingressroute-check.sh`) are staged. Staging any of the test-suite
+triggers re-runs all seven harnesses (`tests/test-*.sh`) together, not just
 the one whose trigger fired. The
 other seven checks (sync waves, YAML validity, plaintext
 secrets, secret templates, :latest tag guard, SMB iocharset, CronJob/Backup schedule)
@@ -296,6 +297,7 @@ homelab-k8s/
 ├── apps/
 │   ├── manifests/                # One ArgoCD Application manifest per app
 │   ├── argocd/                   # ArgoCD install manifest + IngressRoute + ConfigMap
+│   ├── apprise/                  # Apprise API notification router (Apprise→ntfy; /notify per-key Basic, SSO UI)
 │   ├── arr-stack/                # *arr media stack (Bazarr, NeutArr, Prowlarr, etc.)
 │   ├── authentik/                # Authentik SSO — server, worker, Redis, LDAP outpost
 │   ├── aws-ddns/                 # AWS Dynamic DNS updater
@@ -317,6 +319,7 @@ homelab-k8s/
 │   ├── metallb/                  # MetalLB Helm values + IPAddressPool
 │   ├── n8n/                      # n8n workflow automation
 │   ├── nfs-csi/                  # NFS CSI driver Helm values
+│   ├── ntfy/                     # ntfy notification hub (Postgres-backed, deny-all auth, declarative users)
 │   ├── open-webui/               # Open WebUI AI chat interface
 │   ├── plane/                    # Plane CE — project management (issues, cycles, views)
 │   ├── postgres/                 # CNPG Cluster CRD + managed roles
@@ -340,6 +343,7 @@ homelab-k8s/
 │   ├── mongodb-backups.md           # Nightly mongodump backups (schedule, restore, new-app steps)
 │   ├── mongodb-runbooks.md          # New app + migration workflows for MongoDB
 │   ├── n8n-ha-migration.md          # n8n HA migration guide (S3, queue mode)
+│   ├── notifications.md             # ntfy hub + Apprise router (auth model, rotation, restore, verification)
 │   ├── postgres-backups.md          # Nightly pg_dump backups (schedule, restore, new-app steps)
 │   ├── postgres-runbooks.md         # New app + migration workflows for CNPG
 │   ├── sealed-secrets-key-backup.md # Monthly master-key export (schedule, retention, restore)
@@ -403,8 +407,11 @@ homelab-k8s/
 ### Values and secrets
 - The `kubeseal` command must always be written as a single line — never split
   with backslash continuations. It needs to be copy-paste friendly.
-- Placeholder values in secret files must not contain dots (`.`) or dashes (`-`)
-  — use underscores only (e.g. `your_sonarr_api_key_here`). Dots and dashes
+- Secret templates pre-fill known values (usernames, hosts, URLs, formats) and
+  mark only operator-supplied secrets (passwords, keys, tokens) with
+  `__UPPER_SNAKE__` replacement strings (e.g. `__DB_PASSWORD__`); the same
+  string marks the same value in every file it appears in. Placeholders must
+  not contain dots (`.`) or dashes (`-`) — underscores only; dots and dashes
   break word-selection in editors and terminals, making copy-paste harder.
 - Apps that use PostgreSQL require the database password in **two** secrets: one
   in the `postgres` namespace (for CNPG to set the role password) and one in the
@@ -460,12 +467,17 @@ full workflow including creating, updating, rotating, and backing up secrets.
 - Never commit plaintext secrets. No exceptions.
 - Sealed secrets are namespace-scoped — a secret sealed for namespace `foo` cannot
   be decrypted in namespace `bar`.
-- When creating a new secret, write the plain `secret-*.yaml` with placeholder
-  values and provide the `kubeseal` command alongside it. Do not fill in real
-  values — the user fills those in before sealing.
-- Placeholder values must not contain dots (`.`) or dashes (`-`) — use underscores
-  only (e.g. `your_sonarr_api_key_here`). Dots and dashes break word-selection in
-  editors and terminals, making copy-paste harder.
+- When creating a new secret, write the plain `secret-*.yaml` and provide the
+  `kubeseal` command alongside it. Pre-fill every known value (usernames, hosts,
+  URLs, formats); only operator-supplied secret material (passwords, keys,
+  tokens) gets a replacement string. Never fill in real secret values — the user
+  fills those in before sealing.
+- Replacement strings use `__UPPER_SNAKE__` named for the value they stand in
+  for (e.g. `__DB_PASSWORD__`). A value shared across files (like the dual
+  Postgres password) uses the same string everywhere, making the must-match
+  constraint visible. Placeholder values must not contain dots (`.`) or dashes
+  (`-`) — underscores only; dots and dashes break word-selection in editors and
+  terminals, making copy-paste harder.
 - The `kubeseal` command must always be written as a single line. Never split it
   with backslash continuations — it needs to be copy-paste friendly.
 - Apps that use PostgreSQL require the database password in **two** secrets: one in
@@ -484,7 +496,25 @@ full workflow including creating, updating, rotating, and backing up secrets.
   `IngressRoute` — required for any publicly exposed app
 - ClusterIssuers: `letsencrypt-diceninjagaming-prod` and
   `letsencrypt-diceninjagaming-staging`
-- Always test with the staging issuer first before switching to prod
+- **Staging-first is the rule for genuinely new issuance setups** (a new issuer,
+  new Route53 credentials, or a first cert in a new zone): prove the flow with
+  the staging issuer before touching prod. A new app hostname on an
+  already-proven flow may issue **direct from prod** — the fleet's existing
+  per-app certs already prove the DNS-01 path, so the staging pass would be a
+  throwaway two-sync dance (the `ntfy`/`apprise` certs were issued this way)
+
+### Public DNS (aws-ddns)
+
+DNS records are **not** automatic. Every hostname served on the websecure
+entrypoint — public or internal — must be listed in its zone's aws-ddns
+`DOMAIN` env (`apps/aws-ddns/deployment-aws-ddns-<zone>.yaml`); the Route53
+updaters only maintain listed records. Certificates and IngressRoutes assume
+the hostname already resolves — without the entry the app is unreachable
+externally, and the failure surfaces as cert/ingress troubleshooting when the
+actual missing piece is DNS. When a plan adds a public hostname, enumerate the
+full exposure chain (DNS record → Certificate → IngressRoute) in the plan; the
+internal-vs-public distinction is an access-control question (whitelist
+middleware, per-app certs), not a DNS question — both kinds need the record.
 
 ---
 
@@ -673,6 +703,28 @@ Authentik is the primary SSO layer, deployed as raw manifests in `apps/authentik
   IngressRoute
 - Publicly exposed apps handle OIDC directly (e.g. Mealie, Manyfold) — no
   Traefik auth middleware needed on their routes
+
+**Forward-auth provider modes** (set per provider in the Authentik UI when
+creating it):
+
+- **Apps on `*.diceninjagaming.com`** (arr stack) → **domain-level** forward
+  auth. The login redirect lands on `authentik.diceninjagaming.com` (whose
+  IngressRoute already routes the whole host to `authentik-server:9000`) and
+  the session cookie is scoped to the shared parent domain — no per-app
+  routing needed.
+- **Apps on any other domain** (e.g. `apprise.taegost.com`) →
+  **single-application** forward auth. A browser rejects a
+  `Domain=taegost.com` cookie set by the `diceninjagaming.com` auth host, so
+  the login flow must run on the app's own host: each such app's
+  IngressRoute needs a `PathPrefix(`/outpost.goauthentik.io/`)` route to
+  `authentik-server:9000` **before** its catch-all (pattern:
+  `apps/apprise/ingressroute-apprise.yaml`). Without it the SSO redirect
+  404s into the app and login never completes.
+- Domain-level for `taegost.com` (a second authentik hostname + brand +
+  cookie domain) was evaluated 2026-12-13 and deferred: one SSO app doesn't
+  justify a second public SSO endpoint. Revisit when a second
+  `*.taegost.com` app needs Authentik — at that point the shared login and
+  dropped per-app stanzas start paying for the setup.
 
 ---
 

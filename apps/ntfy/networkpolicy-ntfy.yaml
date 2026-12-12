@@ -1,0 +1,70 @@
+# NetworkPolicy — ntfy
+#
+# Ingress: Traefik (public ntfy.taegost.com traffic) plus the apprise
+# namespace (the Apprise→ntfy in-cluster notification route) — both on
+# the ntfy service port ONLY (2586). The apprise admission exists for exactly
+# one flow: Apprise's config group publishes via
+# ntfy://...@ntfy.ntfy.svc.cluster.local:2586/<topic>.
+#
+# Egress: kube-dns + the postgres namespace on 5432 ONLY. ntfy needs no
+# internet egress (no web push, no email, no attachments — all disabled).
+#
+# Cluster targets are namespaceSelectors, NEVER ipBlock to MetalLB IPs or
+# public URLs — calico cannot hairpin pod→Service-ExternalIP, so an ipBlock
+# to the cluster's public IP silently fails. Convention:
+# docs/solutions/runtime-errors/metallb-hairpin-networkpolicy-egress.md
+#
+# Structure reference: apps/fastcrw/networkpolicy-fastcrw.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ntfy
+  namespace: ntfy
+spec:
+  podSelector:
+    matchLabels:
+      app: ntfy
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Traefik pods — public route (ingressroute-ntfy.yaml)
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - protocol: TCP
+          port: 2586
+    # Apprise namespace — Apprise→ntfy publish route.
+    # Namespace-scoped on purpose: any apprise pod may publish on 2586;
+    # credential enforcement stays ntfy's job (apprise token, write-only ACL).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: apprise
+      ports:
+        - protocol: TCP
+          port: 2586
+  egress:
+    # DNS resolution (kube-dns)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Shared CNPG cluster (postgres-rw) — all durable state
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: postgres
+      ports:
+        - protocol: TCP
+          port: 5432

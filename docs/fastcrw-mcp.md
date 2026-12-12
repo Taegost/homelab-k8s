@@ -2,7 +2,7 @@
 
 crw-server ships a built-in MCP (Model Context Protocol) endpoint at `POST /mcp`, so MCP-compatible agents (Claude Code, Hermes, Cursor, Codex CLI) get direct access to fastCRW's scrape/crawl/map/search tools over the standard protocol — no custom glue code between the agent and the REST API. The MCP endpoint rides the same pod, port (3000), renderers, and auth as the REST API: no new network paths, no separate credential.
 
-This document covers the endpoint and transport, auth, the tool surface this deployment exposes (including formats the tool schema does not advertise), output bounding and the screenshot caveat, the Hermes registration, and verification commands. Written as part of the 0.20.0 → 0.55.0 upgrade — see [the upgrade plan](plans/2026-12-10-001-feat-fastcrw-upgrade-mcp-plan.md) for the underlying decisions and its U5 verification checklist, which executes this document against the cluster. For the deployment pattern under the stack (NetworkPolicies, renderer ladder, security contexts), see [the fastCRW multi-service deployment pattern](solutions/conventions/fastcrw-multi-service-deployment-pattern.md).
+This document covers the endpoint and transport, auth, the tool surface this deployment exposes (including formats the tool schema does not advertise), output bounding and the screenshot caveat, the Hermes registration, and verification commands. For the deployment pattern under the stack (NetworkPolicies, renderer ladder, security contexts), see [the fastCRW multi-service deployment pattern](solutions/conventions/fastcrw-multi-service-deployment-pattern.md).
 
 ---
 
@@ -151,7 +151,7 @@ Net effect: one `screenshot@fullPage` call can land megabytes in context where a
 
 ## Hermes registration
 
-Registering fastCRW as an MCP server in Hermes is a **post-merge, operational step** (unit U5 of the upgrade plan). Registration is runtime config on the Hermes agent pod — the application config `/opt/data/config.yaml` on its PVC — **not** anything in this git repo.
+Registering fastCRW as an MCP server in Hermes is a **post-merge, operational step**. Registration is runtime config on the Hermes agent pod — the application config `/opt/data/config.yaml` on its PVC — **not** anything in this git repo.
 
 The entry is an MCP HTTP client registration shaped like:
 
@@ -176,7 +176,7 @@ The key is the same one Hermes already loads into its environment as `FIRECRAWL_
 
 ## Verification
 
-Three curls, in order, prove the endpoint end-to-end. Set `FASTCRW_API_KEY` in the shell first, and run from a host inside the whitelisted subnets (the route is internal-only). These are the upgrade plan's U5 checklist commands; if one of them disagrees with the running server, fix this document — it is the procedure source.
+Three curls, in order, prove the endpoint end-to-end. Set `FASTCRW_API_KEY` in the shell first, and run from a host inside the whitelisted subnets (the route is internal-only). If one of them disagrees with the running server, fix this document — it is the procedure source.
 
 ```bash
 # 1. MCP initialize handshake — expect "protocolVersion":"2025-06-18" in the result.
@@ -202,9 +202,9 @@ One extra check each for auth and transport: POSTing JSON-RPC to `/mcp` **withou
 
 ## Traefik timeout dependency
 
-fastCRW sits behind Traefik (`apps/fastcrw/ingressroute-fastcrw.yaml`), and a scrape that escalates the full render ladder — anti-bot challenge handling, then LightPanda, then Chrome-Stealth — can legitimately run up to **~305 seconds server-side** (the engine's own ceiling with `auto_extend_deadline_for_ladder`; fastCRW 504s after that). Traefik's websecure entrypoint carries explicit `respondingTimeouts` — read and write both set to **320s** — in `apps/traefik/values.yaml`, pinned just above that ceiling. This is a **cap plus drift insurance, not a fix for broken scrapes**: Traefik v3's default `writeTimeout` is unlimited, so nothing cuts long scrapes at the proxy today — the explicit value guarantees the proxy stays the longer hop even if the chart's defaults ever change, and tightens every websecure route to a bounded 320 s window (public sites included).
+fastCRW sits behind Traefik (`apps/fastcrw/ingressroute-fastcrw.yaml`), and a scrape that escalates the full render ladder — anti-bot challenge handling, then LightPanda, then Chrome-Stealth — can legitimately run up to **~305 seconds server-side** (the engine's own ceiling with `auto_extend_deadline_for_ladder`; fastCRW 504s after that). Traefik's websecure entrypoint carries explicit `respondingTimeouts` in `apps/traefik/values.yaml`: `readTimeout: 320s`, pinned just above that ceiling so the proxy never cuts a scrape the server would still finish, and `writeTimeout: 0` — Traefik v3's unlimited-write default, pinned explicitly so a chart-default change cannot re-introduce a finite write cap. The read pin is **cap plus drift insurance, not a fix for broken scrapes**: nothing cuts long scrapes at the proxy today, and the explicit value guarantees the proxy stays the longer hop even if the chart's defaults ever change. The write side is deliberately unlimited because a finite `writeTimeout` severs streaming responses at the deadline — the earlier 320 s write pin killed ntfy's SSE live-streams at 320 s. A future "fix" that re-pins `writeTimeout` to a duration re-breaks every stream; long scrapes stay bounded regardless because fastCRW self-terminates at ~305 s and the proxy forwards its 504.
 
-The rule that matters when debugging long-scrape failures: **the shortest hop wins** — whichever hop (client → Traefik → fastCRW → renderer) has the shortest timeout cuts the request first. A 504 from Traefik means the proxy timed out (check `respondingTimeouts`); a 504 from fastCRW means the server's own ~305 s ceiling tripped. The two are distinguishable by the response's error source.
+The rule that matters when debugging long-scrape failures: **the shortest hop wins** — whichever hop (client → Traefik → fastCRW → renderer) has the shortest timeout cuts the request first. With `writeTimeout` unlimited, the proxy hop no longer cuts long-running responses, so a 504 on a slow scrape is almost certainly fastCRW's own ~305 s ceiling; a 504 from Traefik points at `respondingTimeouts` — now only `readTimeout` can fire, and only for a request whose body takes >320 s to arrive — or at a silently-dropped Helm key. The two are distinguishable by the response's error source.
 
 ---
 
@@ -216,9 +216,8 @@ The rule that matters when debugging long-scrape failures: **the shortest hop wi
 
 ## Related
 
-- `docs/plans/2026-12-10-001-feat-fastcrw-upgrade-mcp-plan.md` — upgrade decisions, single-PR scope, U5 verification checklist
 - `docs/solutions/conventions/fastcrw-multi-service-deployment-pattern.md` — deployment pattern: NetworkPolicies, renderer ladder, security contexts
 - `docs/solutions/conventions/hermes-agent-ssh-sandbox-deployment-pattern.md` — Hermes SSH env passthrough (SendEnv): forwards API keys from the agent to its sandbox hosts; the agent itself loads keys from `/opt/data/.env` on its PVC
 - `apps/fastcrw/configmap-fastcrw-config.yaml` — `[mcp]` section: tool hiding flags, the bounding override point
 - `apps/fastcrw/ingressroute-fastcrw.yaml` — the MCP route: host, wildcard cert, `default-whitelist`
-- `apps/traefik/values.yaml` — websecure `respondingTimeouts` (320s)
+- `apps/traefik/values.yaml` — websecure `respondingTimeouts` (`readTimeout: 320s`, `writeTimeout: 0` — streaming responses survive past 320 s; do not re-pin the write side)

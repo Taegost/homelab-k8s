@@ -13,6 +13,8 @@ An ArgoCD annotation (`argocd.argoproj.io/sync-wave`) that controls the order re
 ### IngressRoute
 Traefik's CRD for HTTP routing. Replaces the standard Kubernetes Ingress resource. Lives in the `traefik` namespace when using the wildcard cert, or in the app's own namespace when using a per-app cert. Cross-namespace middleware references require `allowCrossNamespace: true`. Routes are evaluated in declaration order — more specific `PathPrefix` rules must come before broader ones to avoid unintended matches.
 
+The namespace split is also the access-control boundary: a route in the `traefik` namespace is internal (subnet-restricted, must carry the whitelist middleware), while an app-namespace route is public. A route's classification comes from its own namespace — a cross-namespace middleware reference is a reference, not a location, so a public route referencing shared traefik middlewares stays public.
+
 ### ArgoCD Application
 A CRD that declares what to deploy and where. Points at a directory in this repo; ArgoCD reconciles the cluster state to match. The app-of-apps pattern uses a root Application that points at `apps/manifests/`, which contains one Application per app.
 
@@ -115,6 +117,23 @@ The MCP tool names the supported client (crw-mcp) exposes against fastCRW — `c
 
 ### crw-mcp modes
 The two ways the MCP client connects to fastCRW: proxy mode (points at the deployed service, authenticates with an API key) and embedded mode (in-process, no service URL). Each mode reads its own environment variable names — variables for one mode are silently ignored by the other, so a mode mismatch leaves config dead with no error.
+
+## Notifications
+
+### Notification Hub (ntfy)
+The single self-hosted pub/sub endpoint every source notifies through — `apps/ntfy/`, publicly served at `ntfy.taegost.com`. Clients POST to a topic URL to publish; authenticated clients subscribe (web UI, phone, SSE) to receive. All durable state (12h message cache, users, tokens) lives in the shared CNPG Postgres cluster via `database-url`, connected direct to `postgres-rw` — no PVC, single replica on purpose (ntfy's cluster mode is experimental and rate-limit buckets are per-pod without it). See `docs/notifications.md`.
+
+### Notification Router (Apprise)
+Apprise API (`apps/apprise/`, `apprise.taegost.com`) — the translation layer for sources that speak Apprise but not ntfy, and the seam for re-pointing sources at a different destination without touching them. Its only public surface is the rate-limited `/notify/{key}` route; admin/config routes sit behind Authentik forward-auth, and stateless mode is disabled so payloads never carry destination URLs. Config groups are hand-built state on the `/config` PVC with no git source — the PVC is the sole copy and is treated as secret material, deliberately not backed up.
+
+### Deny-All Default Access
+ntfy's `auth-default-access: deny-all` posture: an unauthenticated request can neither list, subscribe to, nor publish to any topic — a topic name is not a credential. Access exists only through explicit grants: the `taegost` admin user and `auth-access` ACL entries in the server ConfigMap. Sources get their own write-only credential scoped to their own topic.
+
+### Declarative Auth
+ntfy auth state provisioned entirely from git: `NTFY_AUTH_USERS` / `NTFY_AUTH_TOKENS` from a SealedSecret plus `auth-access` ACLs in the ConfigMap, reconciled into the database at every pod startup. Config-listed entries are the single source of truth — removing an entry deletes the user/token on the next restart; UI/API password changes against a provisioned user return 409, so rotation is edit-secret + rollout restart. A fresh database rebuilds identical auth state from env; only the message cache is real database state. Never create users through the UI.
+
+### Config Group + Per-Key Access Mode
+Apprise's unit of delegation: one named stateful configuration (`{key}`) holding destination URL(s), with its own Basic credential pair and one access mode (`user` | `locked` | `public` | `disabled`). A source knows exactly one key and one credential — nothing about where the notification lands. With `APPRISE_CONFIG_LOCK=yes`, keys created via `POST /auth/{key}` default to `locked` when `access` is omitted, so groups are created with explicit `user` access; `POST /move/{key}` relocates a group (config, credentials, access) to a fresh key and is the rotation primitive.
 
 ## Relationships
 

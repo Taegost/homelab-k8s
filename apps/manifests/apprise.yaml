@@ -1,0 +1,33 @@
+# ArgoCD Application — apprise notification router
+#
+# Managed by app-of-apps. Sync-wave 0 (default). CreateNamespace=true
+# handles the apprise namespace creation on first sync.
+#
+# Dependency: the ntfy app (apps/manifests/ntfy.yaml) must be deployed
+# first — the apprise→ntfy publish route targets
+# ntfy.ntfy.svc.cluster.local:2586, and networkpolicy-ntfy.yaml already
+# admits this namespace on that port.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: apprise
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/Taegost/homelab-k8s
+    targetRevision: HEAD
+    path: apps/apprise
+    directory:
+      recurse: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: apprise
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

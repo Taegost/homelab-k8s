@@ -1,0 +1,76 @@
+# ConfigMap — ntfy server.yml (non-secret configuration)
+#
+# Mounted into the ntfy pod at /etc/ntfy/server.yml via subPath
+# (deployment-ntfy.yaml). Secret configuration (users, tokens, database URL)
+# does NOT live here — it arrives via env vars from sealedsecret-ntfy.yaml
+# (NTFY_AUTH_USERS / NTFY_AUTH_TOKENS / NTFY_DATABASE_URL), so bcrypt hashes
+# and bearer tokens never sit in git. The split is deliberate: reviewable ACLs
+# in git, credentials in SealedSecrets.
+#
+# GOTCHA (subPath mount): changes to this ConfigMap are NOT picked up by a
+# running pod — subPath-mounted files do not update in place. After editing,
+# restart the workload:
+#   kubectl rollout restart deployment ntfy -n ntfy
+#
+# GOTCHA (fatal pairing): do NOT add cache-file, auth-file, or web-push-file
+# to this file. ntfy refuses to start if any of them is set alongside
+# database-url (which comes in via env) — https://docs.ntfy.sh/config/.
+#
+# Docs: https://docs.ntfy.sh/config/
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ntfy-server
+  namespace: ntfy
+data:
+  server.yml: |
+    # Public URL — ntfy uses it to generate absolute links in the web UI,
+    # emails, and message attachments. Must match the IngressRoute host
+    # (ingressroute-ntfy.yaml).
+    base-url: https://ntfy.taegost.com
+
+    # Unprivileged listen port. The image defaults to :80, which a non-root
+    # process cannot bind — the Deployment runs as UID 1000 (image audit:
+    # docs/solutions/base-images-ntfy.md). 2586 is the port used in upstream's
+    # own non-root examples. Must match containerPort in deployment-ntfy.yaml,
+    # the Service, NetworkPolicy port, and the IngressRoute backend.
+    listen-http: ":2586"
+
+    # Auth from the first deploy: an unauthenticated request cannot list,
+    # subscribe to, or publish to ANY topic. Explicit grants below
+    # (auth-access) plus the admin role on the taegost user (NTFY_AUTH_USERS)
+    # are the only access that exists.
+    auth-default-access: deny-all
+
+    # Web UI login: login form shown, login REQUIRED for all web
+    # app actions, no self-signup. Users are provisioned declaratively via
+    # NTFY_AUTH_USERS — never create users through the UI; config-listed
+    # users are the single source of truth and removing an entry deletes the
+    # user on next restart.
+    enable-login: true
+    require-login: true
+    enable-signup: false
+
+    # Traefik terminates TLS in front of ntfy; behind-proxy makes ntfy trust
+    # X-Forwarded-For so per-visitor rate limits see real client IPs instead
+    # of the proxy's.
+    behind-proxy: true
+
+    # Message retention in the Postgres-backed cache: 12h.
+    # Older messages are pruned from the database on ntfy's maintenance
+    # interval — this is also what keeps the nightly dump from growing.
+    cache-duration: "12h"
+
+    # Declarative ACL entries (apprise write-only on the test topic).
+    # Format per https://docs.ntfy.sh/config/#access-control — each entry is a
+    # single string "<username>:<topic-pattern>:<access>"; access aliases are
+    # rw / ro / wo / deny. Entries are created/updated at startup; removing an
+    # entry deletes it from the database on next restart.
+    #
+    # apprise-test is the topic the Apprise notification-router user publishes
+    # to (the Apprise config group's destination targets it). wo = write-only:
+    # the apprise user can publish but never
+    # subscribe or read back. The admin (taegost) needs no entry — the admin
+    # role grants all topics implicitly.
+    auth-access:
+      - "apprise:apprise-test:wo"

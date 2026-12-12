@@ -1,0 +1,172 @@
+# Deployment — ntfy (notification hub)
+#
+# ntfy v2.38.4, single replica, ALL durable state in the shared CNPG Postgres
+# cluster via NTFY_DATABASE_URL (message cache, users/ACLs/tokens, usage
+# counters) — there is NO PVC and NO fsGroup anywhere in this pod; a fresh
+# database rebuilds auth state from the SealedSecret env.
+#
+# Single replica on purpose: without the experimental cluster mesh,
+# subscriber fan-out and rate-limit buckets are per-pod, and upstream calls
+# cluster mode "not ready for production". Node-failure survival comes from
+# CNPG (the data) plus ordinary pod rescheduling (~1 min, zero data loss).
+#
+# Recreate (the repo's single-replica convention): single-replica ntfy in
+# non-cluster mode delivers uncached SSE/websocket messages pod-locally.
+# RollingUpdate lets the replacement pod go Ready while the old one still
+# holds subscribers, and a Cache: no publish routed to the new pod never
+# reaches them (no DB row to replay from). Recreate exits the old process
+# first. No PVC here — Recreate is about message delivery, not volume
+# attachment.
+#
+# securityContext is from the image audit (docs/solutions/base-images-ntfy.md,
+# audited via .claude/skills/homelab-image-audit/audit.sh): alpine + static Go
+# binary, no USER in the Dockerfile, no privilege drop, no writable paths with
+# the PG backend. 1000:1000 per cluster convention; drop ALL, no adds;
+# readOnlyRootFilesystem — ntfy writes nothing to disk with database-url set.
+#
+# GOTCHA (DB-blind readiness): /v1/health and /v1/ready are auth-exempt but do
+# NOT check Postgres (without clustering). A PG outage leaves the pod Ready
+# while every publish fails. Accepted for the homelab; the ntfy_db_up metric
+# is what would catch it if monitoring lands.
+#
+# GOTCHA (schema upgrades are one-way): ntfy runs PG migrations before
+# serving; newer schemas refuse older binaries and downgrades are unsupported.
+# Trigger a manual backup run (docs/postgres-backups.md) BEFORE any image bump.
+#
+# GOTCHA (config changes): server.yml is subPath-mounted — edit
+# configmap-ntfy-server.yaml, then kubectl rollout restart deployment ntfy -n ntfy.
+#
+# Dependencies: sealedsecret-ntfy.yaml (this dir, wave -1) must be sealed and
+# synced first — until then pods sit in CreateContainerConfigError. The ntfy
+# database + role come from apps/ntfy/database-ntfy.yaml and the postgres-ns
+# db-credentials secret.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ntfy
+  namespace: ntfy
+spec:
+  replicas: 1
+  # Recreate, not RollingUpdate: single-replica ntfy in non-cluster mode
+  # delivers uncached SSE/websocket messages pod-locally. RollingUpdate lets
+  # the replacement pod go Ready while the old one still holds subscribers,
+  # and a Cache: no publish routed to the new pod never reaches them (no DB
+  # row to replay from). Recreate exits the old process first. Also matches
+  # the repo's single-replica convention.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ntfy
+  template:
+    metadata:
+      labels:
+        app: ntfy
+    spec:
+      # No K8s API access needed.
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ntfy
+          # Pinned — bump deliberately and trigger a manual DB backup first
+          # (schema upgrades are one-way; see header).
+          image: binwiederhier/ntfy:v2.38.4
+          # Image ENTRYPOINT is `ntfy`; serve runs the HTTP server reading
+          # /etc/ntfy/server.yml (mounted below).
+          args:
+            - serve
+          ports:
+            - name: http
+              containerPort: 2586
+          env:
+            # Declarative users (taegost admin + apprise), format
+            # "<username>:<bcrypt-hash>:<role>,..." — single source of truth
+            # for auth state. Source: sealedsecret-ntfy.yaml.
+            - name: NTFY_AUTH_USERS
+              valueFrom:
+                secretKeyRef:
+                  name: ntfy
+                  key: auth_users
+            # Pre-provisioned bearer tokens, format "<username>:<token>[:<label>]".
+            - name: NTFY_AUTH_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: ntfy
+                  key: auth_tokens
+            # postgres://ntfy:...@postgres-rw.postgres.svc.cluster.local:5432/ntfy
+            # — DIRECT to the primary, bypassing the PgBouncer pooler: ntfy
+            # keeps a long-lived connection pool and the pooler's transaction
+            # mode with pgx prepared statements is unverified.
+            - name: NTFY_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ntfy
+                  key: database_url
+          # startupProbe: migrations run before ntfy starts serving — give the
+          # first boot a generous budget (fresh DB + full schema) before
+          # readiness/liveness take over. httpGet probes, no exec timeouts.
+          startupProbe:
+            httpGet:
+              path: /v1/health
+              port: 2586
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 72  # 6 minutes of migration headroom
+          # readinessProbe: DB-blind (see header) — gates pod into Service
+          # only on "HTTP server up".
+          readinessProbe:
+            httpGet:
+              path: /v1/ready
+              port: 2586
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          # liveness: /v1/health is a trivial always-200 endpoint — catches a
+          # hung HTTP server, never flaps on a PG outage (also DB-blind).
+          livenessProbe:
+            httpGet:
+              path: /v1/health
+              port: 2586
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            # From the image audit (docs/solutions/base-images-ntfy.md):
+            # alpine + static Go binary, no USER/no drop in the image, no
+            # writable paths with the PG backend. No fsGroup — no volumes
+            # need group ownership.
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            # subPath mount of the ConfigMap's server.yml key — see the
+            # configmap header for the rollout-restart gotcha.
+            - name: config
+              mountPath: /etc/ntfy/server.yml
+              subPath: server.yml
+              readOnly: true
+            # Defensive scratch under a read-only rootfs (audit KB entry).
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            # Go binary, modest footprint — limits stay under 1Gi, so the
+            # repo's memory-tier node affinity is deliberately NOT set.
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: ntfy-server
+        - name: tmp
+          emptyDir: {}

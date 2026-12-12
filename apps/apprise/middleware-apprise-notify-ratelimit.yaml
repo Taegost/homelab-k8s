@@ -1,0 +1,35 @@
+# Middleware — apprise-notify-ratelimit
+#
+# Rate limits the public notification entrypoint (/notify/...) on
+# ingressroute-apprise.yaml — the one machine-facing route that carries
+# credentials but no SSO, so abuse protection must come from the proxy layer.
+#
+# Sizing (rate-limit double stack): the limit sits comfortably
+# ABOVE ntfy's visitor-request-limit defaults (60 burst, replenish 1 per 5s
+# ≈ 12/s sustained) so Traefik only stops floods and ntfy's own per-visitor
+# limits remain the fine-grained control underneath:
+#   average 1200 / 1m = 20/s sustained (> 12/s), burst 120 (= 2x ntfy's burst).
+#
+# Third limiter in the chain: the apprise image's own nginx-strict config
+# (STRICT_MODE=yes in deployment-apprise.yaml) rate-limits /notify in-pod at
+# 10r/s burst 20 per pod — a burst that defeats Traefik still hits that one.
+# Adjust Traefik's numbers only after checking the layering; verification
+# requires observing a deliberate 429 before close.
+#
+# Note: Traefik runs as 2 replicas and rate limit state is not shared between
+# them. In practice each replica tracks independently, so a client
+# load-balanced across both replicas sees up to 2x the stated limit.
+# Acceptable at homelab scale; if shared enforcement is needed, Traefik
+# supports a Redis-backed rate limit plugin.
+# (Same posture as apps/n8n/middleware-n8n-webhook-ratelimit.yaml — shape
+# copied from there.)
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: apprise-notify-ratelimit
+  namespace: apprise
+spec:
+  rateLimit:
+    average: 1200
+    burst: 120
+    period: 1m

@@ -168,3 +168,19 @@ spec:
         connectionLimit: -1
         passwordSecret:
           name: honcho-db-credentials
+      # ntfy — notification hub (ntfy.taegost.com). Database created by
+      # apps/ntfy/database-ntfy.yaml; the role password comes from
+      # apps/ntfy/sealedsecret-ntfy-db-credentials.yaml (postgres namespace).
+      # Uses postgres-rw (direct, bypasses PgBouncer): ntfy keeps a long-lived
+      # connection pool and its pgx driver uses prepared statements — both
+      # incompatible with transaction-mode pooling. Listed in the
+      # direct-connection exception table of docs/postgres-runbooks.md.
+      - name: ntfy
+        login: true
+        superuser: false
+        createdb: false
+        createrole: false
+        inherit: true
+        connectionLimit: -1
+        passwordSecret:
+          name: ntfy-db-credentials
