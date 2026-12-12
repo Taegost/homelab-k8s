@@ -13,6 +13,8 @@ An ArgoCD annotation (`argocd.argoproj.io/sync-wave`) that controls the order re
 ### IngressRoute
 Traefik's CRD for HTTP routing. Replaces the standard Kubernetes Ingress resource. Lives in the `traefik` namespace when using the wildcard cert, or in the app's own namespace when using a per-app cert. Cross-namespace middleware references require `allowCrossNamespace: true`. Routes are evaluated in declaration order — more specific `PathPrefix` rules must come before broader ones to avoid unintended matches.
 
+The namespace split is also the access-control boundary: a route in the `traefik` namespace is internal (subnet-restricted, must carry the whitelist middleware), while an app-namespace route is public. A route's classification comes from its own namespace — a cross-namespace middleware reference is a reference, not a location, so a public route referencing shared traefik middlewares stays public.
+
 ### ArgoCD Application
 A CRD that declares what to deploy and where. Points at a directory in this repo; ArgoCD reconciles the cluster state to match. The app-of-apps pattern uses a root Application that points at `apps/manifests/`, which contains one Application per app.
 
