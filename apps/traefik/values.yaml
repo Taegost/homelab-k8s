@@ -58,22 +58,39 @@ ports:
     protocol: TCP
     transport:
       respondingTimeouts:
-        # fastCRW 0.55.0's server-side render+scrape ceiling is ~305 s (the
-        # engine 504s after that); 320 s sits just above it so the proxy
-        # never cuts a scrape the server would still finish. NOTE this is a
-        # CAP, not a widening: Traefik v3's default writeTimeout is
-        # unlimited, so nothing kills long scrapes today — the value pins
-        # the window explicitly as insurance against chart-default drift.
-        # (readTimeout's 60 s default only bounds reading the request body,
-        # which completes in milliseconds — it was never the bottleneck.)
-        # Shortest hop wins when debugging 504s: proxy read/write here vs
-        # fastCRW's own ~305 s ceiling (see docs/fastcrw-mcp.md).
-        # Entrypoint-level only — Traefik has no per-route responding
-        # timeouts, so this caps every websecure route; the public
-        # unauthenticated ones (wordpress sites, authentik) move from the
-        # unlimited writeTimeout default to this 320 s cap.
+        # Two knobs, pinned in opposite directions on purpose.
+        # readTimeout: 320s is the fastCRW scrape insurance (kept from the
+        # 2026-12-11 pin): fastCRW 0.55.0's server-side render+scrape
+        # ceiling is ~305 s (the engine 504s after that), so 320 s sits
+        # just above it and the proxy never cuts a scrape the server would
+        # still finish. readTimeout only bounds reading the request, which
+        # completes in milliseconds — the value is insurance against
+        # chart-default drift, not a cap that fires in practice.
+        # writeTimeout: 0 restores Traefik v3's original unlimited-write
+        # default, pinned explicitly as drift insurance the other way: a
+        # finite writeTimeout severs streaming responses at the deadline,
+        # and the previous 320 s write pin killed ntfy's SSE live-streams
+        # at 320 s (KTD5 in
+        # docs/plans/2026-12-11-001-feat-ntfy-apprise-notification-hub-plan.md).
+        # Re-pinning writeTimeout to "fix" a slow endpoint re-breaks every
+        # stream — don't. Long scrapes stay bounded anyway: fastCRW
+        # self-terminates at ~305 s and the proxy forwards its 504, so
+        # nothing hangs forever; fastCRW loses only proxy-side write
+        # insurance, not its own ceiling.
+        # Entrypoint-global — Traefik has no per-route responding timeouts,
+        # so every websecure route shares these values: public
+        # unauthenticated routes (wordpress sites, authentik) return from
+        # the 320 s write cap to stock Traefik's unlimited writeTimeout —
+        # an accepted trade-off — and every stream survives past 320 s.
+        # Idle connections stay capped by idleTimeout (Traefik default
+        # 180 s, not set here), which healthy streams never touch (ntfy
+        # clients keepalive every 45 s).
+        # Shortest hop wins when debugging 504s: with writes unlimited,
+        # this entrypoint no longer cuts a long-running response — a 504
+        # on a slow scrape is fastCRW's own ~305 s ceiling (see
+        # docs/fastcrw-mcp.md).
         readTimeout: 320s
-        writeTimeout: 320s
+        writeTimeout: 0
   # LDAPS entrypoint for the Authentik LDAP outpost.
   # Traefik SNI-routes on this port via IngressRouteTCP (passthrough).
   # The LDAP outpost handles TLS termination itself.
