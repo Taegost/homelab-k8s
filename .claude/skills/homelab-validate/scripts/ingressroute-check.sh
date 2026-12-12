@@ -5,8 +5,30 @@ set -euo pipefail
 
 echo "=== IngressRoute Consistency ==="
 
-# Internal routes in traefik namespace — must have default-whitelist middleware
-internal_missing=$(git diff --cached --name-only --diff-filter=ACMR | xargs -r grep -l "namespace: traefik" 2>/dev/null | xargs -r grep -L "default-whitelist" 2>/dev/null || true)
+# Internal routes in traefik namespace — must have default-whitelist middleware.
+# Classification uses the IngressRoute's OWN metadata.namespace (YAML-parsed),
+# NOT a raw grep for "namespace: traefik" — app-namespace routes reference
+# traefik-namespace middlewares (default-headers, authentik) in every public
+# app (mealie pattern), and a string grep misclassifies those as internal
+# (false FAIL). Introduced when the ntfy plan first staged such a route.
+internal_missing=$(git diff --cached --name-only --diff-filter=ACMR | xargs -r grep -l "kind: IngressRoute" 2>/dev/null | python3 -c '
+import sys, yaml
+for path in sys.stdin:
+    path = path.strip()
+    if not path:
+        continue
+    try:
+        docs = [d for d in yaml.safe_load_all(open(path)) if isinstance(d, dict)]
+    except Exception:
+        continue  # malformed YAML is the yaml-validity check"s job
+    for doc in docs:
+        if doc.get("kind") != "IngressRoute":
+            continue
+        ns = (doc.get("metadata") or {}).get("namespace") or ""
+        if ns == "traefik" and "default-whitelist" not in open(path).read():
+            print(path)
+        break  # one IngressRoute per file by repo convention
+' 2>/dev/null || true)
 if [ -n "$internal_missing" ]; then
   echo "FAIL: internal IngressRoute(s) missing default-whitelist middleware:"
   echo "$internal_missing"
