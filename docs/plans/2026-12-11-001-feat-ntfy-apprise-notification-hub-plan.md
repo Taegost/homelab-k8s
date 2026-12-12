@@ -2,6 +2,7 @@
 title: "feat: ntfy + Apprise notification hub"
 type: feat
 date: 2026-12-11
+status: completed
 issue: https://github.com/Taegost/homelab-k8s/issues/105
 ---
 
