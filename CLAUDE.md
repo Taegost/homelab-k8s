@@ -407,8 +407,11 @@ homelab-k8s/
 ### Values and secrets
 - The `kubeseal` command must always be written as a single line — never split
   with backslash continuations. It needs to be copy-paste friendly.
-- Placeholder values in secret files must not contain dots (`.`) or dashes (`-`)
-  — use underscores only (e.g. `your_sonarr_api_key_here`). Dots and dashes
+- Secret templates pre-fill known values (usernames, hosts, URLs, formats) and
+  mark only operator-supplied secrets (passwords, keys, tokens) with
+  `__UPPER_SNAKE__` replacement strings (e.g. `__DB_PASSWORD__`); the same
+  string marks the same value in every file it appears in. Placeholders must
+  not contain dots (`.`) or dashes (`-`) — underscores only; dots and dashes
   break word-selection in editors and terminals, making copy-paste harder.
 - Apps that use PostgreSQL require the database password in **two** secrets: one
   in the `postgres` namespace (for CNPG to set the role password) and one in the
@@ -464,12 +467,17 @@ full workflow including creating, updating, rotating, and backing up secrets.
 - Never commit plaintext secrets. No exceptions.
 - Sealed secrets are namespace-scoped — a secret sealed for namespace `foo` cannot
   be decrypted in namespace `bar`.
-- When creating a new secret, write the plain `secret-*.yaml` with placeholder
-  values and provide the `kubeseal` command alongside it. Do not fill in real
-  values — the user fills those in before sealing.
-- Placeholder values must not contain dots (`.`) or dashes (`-`) — use underscores
-  only (e.g. `your_sonarr_api_key_here`). Dots and dashes break word-selection in
-  editors and terminals, making copy-paste harder.
+- When creating a new secret, write the plain `secret-*.yaml` and provide the
+  `kubeseal` command alongside it. Pre-fill every known value (usernames, hosts,
+  URLs, formats); only operator-supplied secret material (passwords, keys,
+  tokens) gets a replacement string. Never fill in real secret values — the user
+  fills those in before sealing.
+- Replacement strings use `__UPPER_SNAKE__` named for the value they stand in
+  for (e.g. `__DB_PASSWORD__`). A value shared across files (like the dual
+  Postgres password) uses the same string everywhere, making the must-match
+  constraint visible. Placeholder values must not contain dots (`.`) or dashes
+  (`-`) — underscores only; dots and dashes break word-selection in editors and
+  terminals, making copy-paste harder.
 - The `kubeseal` command must always be written as a single line. Never split it
   with backslash continuations — it needs to be copy-paste friendly.
 - Apps that use PostgreSQL require the database password in **two** secrets: one in
