@@ -165,11 +165,11 @@ fi
 #     they assert behavior, not repo state). Runs when ANY backup script
 #     ConfigMap (db-backup-script, sealed-secrets-key-export,
 #     mariadb-backup-verify-script, mongodb-backup-script), ANY tests/
-#     harness, or EITHER covered check script (cronjob-schedule-check,
-#     db-version-pin-check) is staged: any of those can change what the
-#     cases assert or how the checks behave, so all six harnesses re-run
-#     together as one suite.
-#     All six test exactly what is being committed: EVERY harness runs
+#     harness, or any covered check script (cronjob-schedule-check,
+#     db-version-pin-check, ingressroute-check) is staged: any of those can
+#     change what the cases assert or how the checks behave, so every
+#     harness re-runs together as one suite.
+#     They test exactly what is being committed: EVERY harness runs
 #     against an INDEX SNAPSHOT — the files they touch (all six
 #     harnesses, both check scripts, and all four backup-script
 #     ConfigMaps) are materialized from the index into a temp dir
@@ -187,7 +187,7 @@ fi
 if echo "$STAGED" | grep -Eq '^apps/postgres/configmap-db-backup-script\.yaml$|^apps/sealed-secrets-key-backup/configmap-sealed-secrets-key-export\.yaml$|^apps/mariadb/configmap-mariadb-backup-verify-script\.yaml$|^apps/percona-mongodb/configmap-mongodb-backup-script\.yaml$|^tests/|cronjob-schedule-check\.sh$|db-version-pin-check\.sh$|ingressroute-check\.sh$'; then
   echo ""
   echo "[15/15] Repo test suite (db-backup / sealed-secrets-key-export / mariadb-backup-verify / mongodb-backup / cronjob-schedule / db-version-pin / ingressroute)..."
-  # Index snapshot for ALL six harnesses (see rationale above).
+  # Index snapshot for ALL harnesses (see rationale above).
   SNAP=$(mktemp -d "${TMPDIR:-/tmp}/homelab-precommit-tests.XXXXXX")
   mkdir -p "$SNAP/tests" "$SNAP/apps/postgres" "$SNAP/apps/percona-mongodb" "$SNAP/apps/sealed-secrets-key-backup" "$SNAP/apps/mariadb" "$SNAP/.claude/skills/homelab-validate/scripts"
   for f in \

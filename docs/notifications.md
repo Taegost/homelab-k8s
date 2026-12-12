@@ -74,7 +74,7 @@ issue #105).
 | ntfy state | CNPG database `ntfy` via `NTFY_DATABASE_URL` — message cache (12h), users, tokens, ACLs. Direct connection to `postgres-rw`, bypasses PgBouncer (see [postgres-runbooks.md](postgres-runbooks.md)) |
 | ntfy auth | `auth-default-access: deny-all`, login required, signup disabled, `behind-proxy: true` |
 | ntfy ACLs | `auth-access` entries in `configmap-ntfy-server.yaml` (currently `apprise:apprise-test:wo`) |
-| ntfy ingress | `ntfy.taegost.com` → cert `ntfy-taegost-com-tls`, default-headers, **no Authentik ever** (SSE streams would be severed by the auth middleware round-trip) |
+| ntfy ingress | `ntfy.taegost.com` → cert `ntfy-taegost-com-tls`, default-headers, **no Authentik ever** — topics are served at arbitrary root paths, so no route split can separate machine traffic from a UI to guard, and non-browser clients cannot complete an SSO redirect |
 | Apprise API | `caronc/apprise:2.4.0`, 1 replica, **Recreate** (RWO PVC), namespace `apprise` |
 | Apprise state | Longhorn PVC `apprise-config` (1Gi) at `/config` — config groups + per-key credentials, **plaintext, secret material** (below) |
 | Apprise ingress | `/notify` prefix route (rate-limited, no SSO) **before** the catch-all route (Authentik forward-auth) — ordering is load-bearing |

@@ -31,7 +31,8 @@ and no PVC or fsGroup is needed. Mount a defensive `/tmp` emptyDir anyway
 File-based backends DO need writable paths: `cache-file` (default
 `/var/cache/ntfy/cache.db`), `auth-file`, `attachment-cache-dir`. Those
 setups would need a volume + fsGroup — not how this cluster deploys ntfy
-(see KTD1 in the ntfy plan).
+(all state — message cache, users, tokens, ACLs — lives in the shared
+Postgres database via `NTFY_DATABASE_URL`; no file backends, no PVC).
 
 ## Port
 
@@ -66,7 +67,4 @@ memory-tier affinity needed (Go binary, modest memory footprint).
   `ENTRYPOINT ["ntfy"]`, no USER
 - https://docs.ntfy.sh/config/ — database-url semantics, fatal config
   pairing, listen-http, health endpoints (/v1/health, /v1/ready)
-- `docs/plans/2026-12-11-001-feat-ntfy-apprise-notification-hub-plan.md` —
-  KTD1 (PG-backed state, no PVC), KTD2 (declarative auth), KTD3 (single
-  replica)
 - `apps/ntfy/deployment-ntfy.yaml` — the working context
