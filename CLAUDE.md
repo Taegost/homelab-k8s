@@ -704,6 +704,28 @@ Authentik is the primary SSO layer, deployed as raw manifests in `apps/authentik
 - Publicly exposed apps handle OIDC directly (e.g. Mealie, Manyfold) — no
   Traefik auth middleware needed on their routes
 
+**Forward-auth provider modes** (set per provider in the Authentik UI when
+creating it):
+
+- **Apps on `*.diceninjagaming.com`** (arr stack) → **domain-level** forward
+  auth. The login redirect lands on `authentik.diceninjagaming.com` (whose
+  IngressRoute already routes the whole host to `authentik-server:9000`) and
+  the session cookie is scoped to the shared parent domain — no per-app
+  routing needed.
+- **Apps on any other domain** (e.g. `apprise.taegost.com`) →
+  **single-application** forward auth. A browser rejects a
+  `Domain=taegost.com` cookie set by the `diceninjagaming.com` auth host, so
+  the login flow must run on the app's own host: each such app's
+  IngressRoute needs a `PathPrefix(`/outpost.goauthentik.io/`)` route to
+  `authentik-server:9000` **before** its catch-all (pattern:
+  `apps/apprise/ingressroute-apprise.yaml`). Without it the SSO redirect
+  404s into the app and login never completes.
+- Domain-level for `taegost.com` (a second authentik hostname + brand +
+  cookie domain) was evaluated 2026-12-13 and deferred: one SSO app doesn't
+  justify a second public SSO endpoint. Revisit when a second
+  `*.taegost.com` app needs Authentik — at that point the shared login and
+  dropped per-app stanzas start paying for the setup.
+
 ---
 
 ## Shared PostgreSQL (CloudNativePG)
