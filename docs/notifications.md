@@ -151,7 +151,13 @@ git and is reconciled into the database at pod startup.
 - Users: `NTFY_AUTH_USERS` env (SealedSecret `ntfy` in namespace `ntfy`,
   key `auth_users`), format `<username>:<bcrypt-hash>:<role>`. Hashes via
   `ntfy user hash`, tokens via `ntfy token generate` — see the header of
-  `apps/ntfy/sealedsecret-ntfy.yaml` for the exact recipe.
+  `apps/ntfy/sealedsecret-ntfy.yaml` for the exact recipe. Neither needs
+  ntfy installed locally — the pinned container provides both commands
+  one-off (interactive, for password prompts):
+  `docker run --rm -it binwiederhier/ntfy:v2.38.4 user hash` and
+  `docker run --rm -it binwiederhier/ntfy:v2.38.4 token generate`. The
+  image tag must match the deployed version so hash/token formats stay
+  in sync with what the pod's ntfy will reconcile.
 - Tokens: `NTFY_AUTH_TOKENS` env (same SealedSecret, key `auth_tokens`).
   Hard cap of **60 tokens per user** (ntfy constant, not configurable).
 - ACLs: `auth-access` entries in `configmap-ntfy-server.yaml`
