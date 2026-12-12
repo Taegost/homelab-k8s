@@ -27,7 +27,7 @@ Credentials are never duplicated: each job reads the app's **existing** `<app>-d
 
 ## Schedule
 
-All times are `America/New_York` (each CronJob sets `timeZone`, and the container env sets `TZ=America/New_York` so dump filename timestamps read ET too). Jobs run 15 minutes apart across the window 01:00–04:15 ET.
+All times are `America/New_York` (each CronJob sets `timeZone`, and the container env sets `TZ=America/New_York` so dump filename timestamps read ET too). Jobs run 15 minutes apart across the window 01:00–04:30 ET.
 
 | App | DB name (`DB_NAME`) | CronJob | Schedule (ET) | Cron expression | Manifest | Secret (`envFrom`) |
 |---|---|---|---|---|---|---|
@@ -41,12 +41,14 @@ All times are `America/New_York` (each CronJob sets `timeZone`, and the containe
 | librechat (RAG) | `librechat_rag` | `librechat-rag-db-backup` | 03:45 | `45 3 * * *` | `apps/librechat/cronjob-librechat-rag-db-backup.yaml` | `librechat-rag-db-credentials` |
 | plane | `plane` | `plane-db-backup` | 04:00 | `0 4 * * *` | `apps/plane/cronjob-plane-db-backup.yaml` | `plane-db-credentials` |
 | honcho | `honcho` | `honcho-db-backup` | 04:15 | `15 4 * * *` | `apps/honcho/cronjob-honcho-db-backup.yaml` | `honcho-db-credentials` |
+| ntfy | `ntfy` | `ntfy-db-backup` | 04:30 | `30 4 * * *` | `apps/ntfy/cronjob-ntfy-db-backup.yaml` | `ntfy-db-credentials` |
 
-Three things are deliberate in this table:
+Four things are deliberate in this table:
 
-- **Nothing is scheduled 02:00–02:59 ET.** That hour does not exist on the America/New_York spring-forward night, and Kubernetes silently skips CronJobs scheduled inside it once a year — the job just never fires that night, with no error anywhere. Every schedule is deliberately outside that hour, so the fleet simply stretches 01:00–02:00 and 03:00–04:15 on the DST night.
+- **Nothing is scheduled 02:00–02:59 ET.** That hour does not exist on the America/New_York spring-forward night, and Kubernetes silently skips CronJobs scheduled inside it once a year — the job just never fires that night, with no error anywhere. Every schedule is deliberately outside that hour, so the fleet simply stretches 01:00–02:00 and 03:00–04:30 on the DST night.
 - **The librechat job is the one irregular name.** Its CronJob, PVC, secret, and Unraid folder all use `librechat-rag` (hyphenated) because `librechat_rag` is the database name, not the app name. Don't "fix" it — the manifest matches the deployed secret name in the `postgres` namespace.
 - **`librechat-rag-db-backup` fails EVERY night, on purpose.** The `librechat_rag` database is empty (0 rows — LibreChat's RAG feature unused), so its schema-only dump is ~5.8 KB, permanently under the 8192-byte `MIN_DUMP_BYTES` floor. Operator decision 2026-12-07: leave it red. The failure is retained deliberately as (1) a known-red canary for testing backup-failure monitoring/alerting (Issue 90), and (2) a standing reminder to decide whether LibreChat should be deprecated from the cluster at all. If you are debugging backups and this ONE job is red, that is expected — every other red job is a real failure. Revisit if LibreChat is deprecated (job and PVC go away with the app) or RAG starts holding data (dump grows past the floor and the job goes green on its own).
+- **The ntfy slot (04:30) is shared with librechat's MongoDB dump.** The Postgres `ntfy-db-backup` fires at the same minute as librechat's `mongodump` CronJob (PSMDB, different engine and target) — an accepted overlap, not a collision; the 15-minute slots in this window were exhausted. Recorded as SWI.D1 in the notification-hub plan. ntfy is also the newest app on the list: its dump, database, and role all follow the standard pattern in [notifications.md](notifications.md).
 
 ---
 
@@ -102,7 +104,7 @@ kubectl logs -n postgres -l job-name=<job-name> -f
 
 A successful run prints a summary line: `Backup OK: db=<db> file=... size=...B retained=...`.
 
-**Manual runs are NOT serialized against the nightly run.** `concurrencyPolicy: Forbid` governs scheduled fires only — a Job created by hand bypasses it entirely, so triggering inside the 01:00–04:15 ET window can stack a second `pg_dump` beside a live one. When exclusivity matters, run the full sequence below: suspend, wait out any active run, trigger under the fixed name `<app>-db-backup-manual`, wait for terminal state, check the result, re-arm, then clean up. The fixed name is deliberate — step 3 (cleanup of a retained Job) and step 8 (delete after inspection) keep it reusable run after run. Every destructive step (3, 7, 8) is wrapped in a shell guard that only acts on a terminal Job — a pasted block still runs line by line, but a failed check makes each guard print STOP and skip its action, so no destructive command can fire on an unverified Job. Read each STOP line as a hard stop.
+**Manual runs are NOT serialized against the nightly run.** `concurrencyPolicy: Forbid` governs scheduled fires only — a Job created by hand bypasses it entirely, so triggering inside the 01:00–04:30 ET window can stack a second `pg_dump` beside a live one. When exclusivity matters, run the full sequence below: suspend, wait out any active run, trigger under the fixed name `<app>-db-backup-manual`, wait for terminal state, check the result, re-arm, then clean up. The fixed name is deliberate — step 3 (cleanup of a retained Job) and step 8 (delete after inspection) keep it reusable run after run. Every destructive step (3, 7, 8) is wrapped in a shell guard that only acts on a terminal Job — a pasted block still runs line by line, but a failed check makes each guard print STOP and skip its action, so no destructive command can fire on an unverified Job. Read each STOP line as a hard stop.
 
 ```bash
 # 1. Suspend the CronJob so the nightly trigger cannot fire mid-procedure.
@@ -265,9 +267,9 @@ For a real disaster recovery into a rebuilt cluster, the same procedure applies 
 
 ## Upgrading Postgres (version-pin rule)
 
-The 10 backup CronJobs pin `image: postgres:18.3` — an exact major-version match to the cluster's `ghcr.io/cloudnative-pg/postgresql:18.3` pin in `apps/postgres/cluster-postgres.yaml`. `pg_dump` must be **at least the server's major version** to dump reliably, so a client older than the server can silently produce broken dumps.
+The 11 backup CronJobs pin `image: postgres:18.3` — an exact major-version match to the cluster's `ghcr.io/cloudnative-pg/postgresql:18.3` pin in `apps/postgres/cluster-postgres.yaml`. `pg_dump` must be **at least the server's major version** to dump reliably, so a client older than the server can silently produce broken dumps.
 
-**Rule: bump the 10 CronJob image tags in the SAME change as the cluster `imageName` bump.** Both pins sit one grep apart:
+**Rule: bump the 11 CronJob image tags in the SAME change as the cluster `imageName` bump.** Both pins sit one grep apart:
 
 ```bash
 grep -rn "postgres.*:18" apps/postgres/cluster-postgres.yaml apps/*/cronjob-*-db-backup.yaml
@@ -298,7 +300,7 @@ Each app's backup is two manifest files copied from an existing app plus one sch
 1. **Copy the two manifests** from any existing app into the new app's directory:
    `persistentvolumeclaim-<app>-db-backups.yaml` and `cronjob-<app>-db-backup.yaml` (e.g. copy honcho's pair). Both set `namespace: postgres` explicitly — keep that, even though the files live in the app's directory.
 2. **Set the app-specific values:** `DB_NAME` (the database created for the app), the `envFrom` Secret name (`<app>-db-credentials` — it must already exist in the `postgres` namespace with keys `username`/`password`, which it does if the database was provisioned per [postgres-runbooks.md](postgres-runbooks.md)), and all resource names (CronJob `<app>-db-backup`, PVC `<app>-db-backups`, volumes/mounts).
-3. **Take the next free 15-minute slot OUTSIDE 02:00–02:59 ET**, within (or extending past) the 01:00–04:15 window. Check the schedule table at the top of this doc for the taken slots; extend past 04:15 if the window is full. **DST rationale, again, because this is the step where it gets violated:** 02:00–02:59 ET does not exist on the America/New_York spring-forward night, and Kubernetes silently skips a job scheduled inside it once a year — no error, just a missing backup. Never schedule in that hour.
+3. **Take the next free 15-minute slot OUTSIDE 02:00–02:59 ET**, within (or extending past) the 01:00–04:30 window. Check the schedule table at the top of this doc for the taken slots; extend past 04:30 if the window is full. **DST rationale, again, because this is the step where it gets violated:** 02:00–02:59 ET does not exist on the America/New_York spring-forward night, and Kubernetes silently skips a job scheduled inside it once a year — no error, just a missing backup. Never schedule in that hour.
 4. **Optionally set `MAX_BACKUPS`** in the job's env to override the 14-dump default (e.g. a high-churn database that should keep more recovery points). `MIN_DUMP_BYTES` also exists if a floor different from 8192 is warranted — rare. `ORPHAN_GRACE_SECONDS` also exists (orphan-sweep grace, see [Retention and tuning](#retention-and-tuning)) — leave the 7200s default unless a hand-created Job legitimately runs longer than two hours.
 5. **Add a row to the schedule table** at the top of this document, including the secret name and any naming irregularity.
 

@@ -95,6 +95,7 @@ Before implementing any change, read the relevant documentation first:
 - **DNS or networking issues** → `docs/troubleshooting.md`
 - **Storage utilisation or trim jobs** → `docs/storage.md`
 - **External service routing** → `apps/traefik/external/README.md`
+- **New hostname on the websecure entrypoint (public or internal)** → add it to the zone's aws-ddns `DOMAIN` list — see "Public DNS (aws-ddns)" under Certificates
 - **n8n HA migration (S3, queue mode, custom nodes)** → `docs/n8n-ha-migration.md`
 - **ArgoCD HA migration** → `docs/argocd-ha-migration.md`
 
@@ -296,6 +297,7 @@ homelab-k8s/
 ├── apps/
 │   ├── manifests/                # One ArgoCD Application manifest per app
 │   ├── argocd/                   # ArgoCD install manifest + IngressRoute + ConfigMap
+│   ├── apprise/                  # Apprise API notification router (Apprise→ntfy; /notify per-key Basic, SSO UI)
 │   ├── arr-stack/                # *arr media stack (Bazarr, NeutArr, Prowlarr, etc.)
 │   ├── authentik/                # Authentik SSO — server, worker, Redis, LDAP outpost
 │   ├── aws-ddns/                 # AWS Dynamic DNS updater
@@ -317,6 +319,7 @@ homelab-k8s/
 │   ├── metallb/                  # MetalLB Helm values + IPAddressPool
 │   ├── n8n/                      # n8n workflow automation
 │   ├── nfs-csi/                  # NFS CSI driver Helm values
+│   ├── ntfy/                     # ntfy notification hub (Postgres-backed, deny-all auth, declarative users)
 │   ├── open-webui/               # Open WebUI AI chat interface
 │   ├── plane/                    # Plane CE — project management (issues, cycles, views)
 │   ├── postgres/                 # CNPG Cluster CRD + managed roles
@@ -340,6 +343,7 @@ homelab-k8s/
 │   ├── mongodb-backups.md           # Nightly mongodump backups (schedule, restore, new-app steps)
 │   ├── mongodb-runbooks.md          # New app + migration workflows for MongoDB
 │   ├── n8n-ha-migration.md          # n8n HA migration guide (S3, queue mode)
+│   ├── notifications.md             # ntfy hub + Apprise router (auth model, rotation, restore, verification)
 │   ├── postgres-backups.md          # Nightly pg_dump backups (schedule, restore, new-app steps)
 │   ├── postgres-runbooks.md         # New app + migration workflows for CNPG
 │   ├── sealed-secrets-key-backup.md # Monthly master-key export (schedule, retention, restore)
@@ -484,7 +488,25 @@ full workflow including creating, updating, rotating, and backing up secrets.
   `IngressRoute` — required for any publicly exposed app
 - ClusterIssuers: `letsencrypt-diceninjagaming-prod` and
   `letsencrypt-diceninjagaming-staging`
-- Always test with the staging issuer first before switching to prod
+- **Staging-first is the rule for genuinely new issuance setups** (a new issuer,
+  new Route53 credentials, or a first cert in a new zone): prove the flow with
+  the staging issuer before touching prod. A new app hostname on an
+  already-proven flow may issue **direct from prod** — the fleet's existing
+  per-app certs already prove the DNS-01 path, so the staging pass would be a
+  throwaway two-sync dance (the `ntfy`/`apprise` certs were issued this way)
+
+### Public DNS (aws-ddns)
+
+DNS records are **not** automatic. Every hostname served on the websecure
+entrypoint — public or internal — must be listed in its zone's aws-ddns
+`DOMAIN` env (`apps/aws-ddns/deployment-aws-ddns-<zone>.yaml`); the Route53
+updaters only maintain listed records. Certificates and IngressRoutes assume
+the hostname already resolves — without the entry the app is unreachable
+externally, and the failure surfaces as cert/ingress troubleshooting when the
+actual missing piece is DNS. When a plan adds a public hostname, enumerate the
+full exposure chain (DNS record → Certificate → IngressRoute) in the plan; the
+internal-vs-public distinction is an access-control question (whitelist
+middleware, per-app certs), not a DNS question — both kinds need the record.
 
 ---
 

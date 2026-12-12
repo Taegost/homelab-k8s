@@ -19,7 +19,7 @@ For disaster recovery (cluster loss, full restore from backup), see [disaster-re
 | App connection string | `postgres-pooler.postgres.svc.cluster.local:5432` |
 | Direct cluster string | `postgres-rw.postgres.svc.cluster.local:5432` (avoid for normal app use) |
 
-Applications must connect through PgBouncer (`postgres-pooler`), not directly to the cluster. The only exception is applications that use `SET LOCAL`, advisory locks, or `LISTEN/NOTIFY`, which are incompatible with PgBouncer's transaction pooling mode. The nightly backup jobs bypass the pooler for the same reason — they connect directly to the replica service `postgres-ro` (see [postgres-backups.md](postgres-backups.md)); `hot_standby_feedback` is enabled on the Cluster so long replica dump reads are not canceled by WAL replay.
+Applications must connect through PgBouncer (`postgres-pooler`), not directly to the cluster. The known exceptions: applications that use `SET LOCAL`, advisory locks, or `LISTEN/NOTIFY`, which are incompatible with PgBouncer's transaction pooling mode; and the `ntfy` notification hub, which connects direct to `postgres-rw` because it maintains its own long-lived connection pool and the pooler's transaction mode combined with pgx-style prepared statements is unverified territory for it (see [notifications.md](notifications.md)). The nightly backup jobs bypass the pooler for the same reason — they connect directly to the replica service `postgres-ro` (see [postgres-backups.md](postgres-backups.md)); `hot_standby_feedback` is enabled on the Cluster so long replica dump reads are not canceled by WAL replay.
 
 ### Why local-path instead of Longhorn
 
