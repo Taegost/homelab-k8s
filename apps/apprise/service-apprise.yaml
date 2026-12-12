@@ -1,0 +1,26 @@
+# Service — apprise (ClusterIP, in-cluster only)
+#
+# Port 8000 = the audited listen port (image EXPOSE 8000; nginx binds it
+# non-root — docs/solutions/base-images-apprise.md). The image's supervisord
+# runs nginx in front of gunicorn, which is bound to a unix socket — 8000 is
+# the ONLY TCP port the pod serves.
+#
+# Consumers:
+#   - Traefik → ingressroute-apprise.yaml (public apprise.taegost.com)
+#     Both the /notify/ (rate-limited) and catch-all (Authentik) routes
+#     target this Service.
+#   - kubelet probes go pod-direct (httpGet in deployment-apprise.yaml), not
+#     through this Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: apprise
+  namespace: apprise
+spec:
+  type: ClusterIP
+  selector:
+    app: apprise
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000

@@ -1,0 +1,30 @@
+# Certificate — apprise.taegost.com
+#
+# Apprise is publicly exposed, so it gets a dedicated certificate rather than
+# the shared wildcard. The secret lands in the apprise namespace alongside the
+# IngressRoute that references it (ingressroute-apprise.yaml) — Traefik
+# resolves tls.secretName in the IngressRoute's own namespace.
+#
+# Issued DIRECTLY from letsencrypt-taegost-prod — no staging-issuer first pass
+# (plan KTD8.D1): the fleet's existing per-app certs already prove the DNS-01
+# issuance flow, so the staging pass would be a throwaway two-sync dance.
+# DNS-01 uses the taegost.com Route53 credentials
+# (sealedsecret-route53-credentials-taegost.yaml in apps/cert-manager/); the
+# A record for this hostname is maintained by the aws-ddns taegost updater —
+# apprise.taegost.com was pre-staged into its DOMAIN list in U3
+# (apps/aws-ddns/deployment-aws-ddns-taegost.yaml).
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: apprise-taegost-com
+  namespace: apprise
+spec:
+  secretName: apprise-taegost-com-tls
+  duration: 2160h
+  renewBefore: 720h
+  dnsNames:
+    - apprise.taegost.com
+  issuerRef:
+    name: letsencrypt-taegost-prod
+    kind: ClusterIssuer
+    group: cert-manager.io

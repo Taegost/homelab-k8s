@@ -1,0 +1,300 @@
+# Deployment — apprise (notification router, plan R8-R10)
+#
+# caronc/apprise:2.4.0, single replica, strategy Recreate (Longhorn RWO
+# /config PVC — persistentvolumeclaim-apprise-config.yaml; repo rule for
+# single-replica apps holding an RWO volume).
+#
+# Process model (image audit: docs/solutions/base-images-apprise.md, built
+# from the v2.4.0 Dockerfile + supervisord-startup + nginx confs): supervisord
+# as PID 1 runs nginx (listens on 8000), gunicorn (gevent, UNIX SOCKET
+# /tmp/apprise/gunicorn.sock — not TCP), the reminder scheduler, and the
+# daily pruner. The ONLY TCP port is nginx's 8000.
+#
+# NON-ROOT ON PURPOSE: the image has no USER and its default (root) startup
+# path rewrites its own supervisord.conf with `sed -i` to drop privileges —
+# under readOnlyRootFilesystem that rewrite fails silently and every program
+# then runs as root. Starting the container directly as UID 1000 selects the
+# image's supported non-root branch (upstream's own "Hardened Kubernetes
+# Deployment (Rootless and Read Only)" README example runs exactly this:
+# runAsNonRoot 1000, fsGroup 1000, readOnlyRootFilesystem, drop ALL, /tmp
+# emptyDir). No capabilities needed: port 8000 is unprivileged and nginx has
+# no user-drop to perform.
+#
+# Writable paths: /config PVC (fsGroup 1000 chowns the fresh Longhorn volume
+# for GID 1000) and /tmp emptyDir (supervisord+nginx pids, gunicorn socket,
+# nginx temp dirs — the image's own nginx.conf relocates ALL of those under
+# /tmp, so no /run or /var/log/nginx mounts are needed, despite what the
+# plan guessed). /attach and /plugin stay unwritten (ATTACH_SIZE=0, no
+# custom plugins).
+#
+# PROBES vs AUTH (U5.D1 — resolved by upstream source, do not "fix" this by
+# weakening APPRISE_AUTH_REQUIRED): under APPRISE_AUTH_REQUIRED=yes, plain
+# GET /status is 401-gated by Django's GlobalAuthMiddleware
+# (apprise_api/core/middleware/auth.py at v2.4.0 — non-keyed, non-web routes
+# without Basic credentials fall through to _authentication_response; the
+# HealthCheckView is never reached). kubelet httpGet probes cannot send
+# credentials, so the pod would never go Ready. Fix: the image touches
+# /etc/nginx/server-override.conf at build and `include`s it at server level
+# (the upstream-documented override mechanism — README "Reverse-proxy
+# (NginX) Basic Auth" section documents mounting override confs over these
+# files); the ConfigMap below subPath-mounts an exact-match
+# `location = /status` that answers 200 from nginx. Trade-off (accepted,
+# documented in the KB entry): the probe proves supervisord + nginx + the
+# listen port, not gunicorn — supervisord autorestarts gunicorn, and the
+# e2e notification path (plan U6) is the real check. The /status JSON
+# health details are also replaced by the static 200 for everyone, in-pod
+# and post-SSO — cosmetic only.
+#
+# GOTCHA (secret material on the PVC): config groups and per-key credentials
+# are stored PLAINTEXT in /config (KTD6). Not backed up; groups are
+# re-creatable via the UI. See persistentvolumeclaim-apprise-config.yaml.
+#
+# Dependencies: sealedsecret-apprise.yaml (this dir, wave -1) must be sealed
+# and synced first — until then pods sit in CreateContainerConfigError.
+# Plan: docs/plans/2026-12-11-001-feat-ntfy-apprise-notification-hub-plan.md
+# (R8/R9/R10/R12/R13, KTD4, KTD6, KTD7, KTD8; U5.D1)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  # Lives in this file (not its own configmap-*.yaml) because U5's file list
+  # fixes the files this unit creates and the Deployment is its only
+  # consumer. If you ever need more nginx overrides, promote this to
+  # configmap-apprise-nginx-override.yaml and keep the mount.
+  name: apprise-nginx-override
+  namespace: apprise
+data:
+  # Included by nginx-strict.conf at server level (before the app's route
+  # blocks). Exact-match locations win over the app's regex /status
+  # location, so this is the whole exemption — no other path is touched.
+  # Both spellings covered so a later probe-path tweak can't silently fall
+  # back to the auth-gated Django route (401 → never Ready).
+  server-override.conf: |
+    # Kubelet probe exemption (U5.D1): GET /status is 401-gated by the app's
+    # Django GlobalAuthMiddleware under APPRISE_AUTH_REQUIRED=yes, and kubelet
+    # httpGet probes cannot send credentials. These exact-match locations
+    # answer 200 from nginx itself — inside the pod network only (Traefik's
+    # Authentik middleware still guards /status from the outside). Trade-off
+    # documented in deployment-apprise.yaml's header.
+    location = /status {
+        access_log off;
+        default_type text/plain;
+        return 200 "OK\n";
+    }
+    location = /status/ {
+        access_log off;
+        default_type text/plain;
+        return 200 "OK\n";
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apprise
+  namespace: apprise
+spec:
+  replicas: 1
+  # Longhorn RWO volume attached — Recreate releases it before the
+  # replacement pod schedules (repo rule; RollingUpdate would strand the
+  # volume if the new pod lands on a different node).
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: apprise
+  template:
+    metadata:
+      labels:
+        app: apprise
+    spec:
+      # No K8s API access needed.
+      automountServiceAccountToken: false
+      securityContext:
+        # From the image audit (docs/solutions/base-images-apprise.md;
+        # mirrors upstream's hardened rootless README example). fsGroup 1000
+        # is the Longhorn rule: fresh volumes are root-owned and must be
+        # chowned to the container's GID before first write.
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: apprise
+          # Pinned per plan R8 — exactly 2.4.0. Bump deliberately: re-run
+          # .claude/skills/homelab-image-audit/audit.sh first, and re-verify
+          # the /status probe-auth behavior (the nginx override below depends
+          # on the image still including server-override.conf).
+          image: caronc/apprise:2.4.0
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            # --- Credentials (sealedsecret-apprise.yaml, wave -1) ---
+            # Global administrator login (upstream env names: settings.py
+            # reads APPRISE_USER / APPRISE_PASSWORD — there are no
+            # APPRISE_ADMIN_* names). APPRISE_PASSWORD is required; without
+            # it the admin account is disabled at startup. The admin bypasses
+            # per-key access and APPRISE_CONFIG_LOCK.
+            - name: APPRISE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: apprise
+                  key: admin-user
+            - name: APPRISE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: apprise
+                  key: admin-password
+            # Signs browser login cookies (and /json/urls review
+            # fingerprints). Setting it keeps logins stable across restarts
+            # AND across PVC loss — unset, upstream writes a key file onto
+            # /config instead (the PVC is treated as secret material here).
+            - name: APPRISE_WEB_AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: apprise
+                  key: web-auth-secret
+            # --- Hardening set (plan R10 incl. R10.D1) ---
+            # Require auth globally; per-key Basic credentials guard config
+            # groups (KTD6's one-credential-per-source model).
+            - name: APPRISE_AUTH_REQUIRED
+              value: "yes"
+            # Upstream boolean envs are parsed from the first character
+            # (core/utils.py parse_bool: a/y/1/t/e/+ = true, everything else
+            # = false) — so both "yes" and "disabled" below parse correctly.
+            # Consumed by the image's supervisord-startup (not Django):
+            # selects nginx-strict.conf (adds the in-pod /notify rate limit,
+            # 429 mapping, and tighter response handling).
+            - name: STRICT_MODE
+              value: "yes"
+            # Config groups stored as plain readable files under /config
+            # (choices: hash | simple | disabled). The readable files are why
+            # the PVC is treated as secret material (see header).
+            - name: APPRISE_STATEFUL_MODE
+              value: simple
+            # URLs-in-body publishing OFF (R10.D1) — the stateless /notify
+            # endpoint would defeat the one-credential model. U6 verifies
+            # rejection with a negative test.
+            - name: APPRISE_STATELESS_MODE
+              value: disabled
+            # Exclusive service allowlist (trumps APPRISE_DENY_SERVICES):
+            # ntfy:// is the only schema a notification may use (KTD7).
+            # Widening later (Telegram, email...) is a one-env change
+            # (plan Deferred section).
+            - name: APPRISE_ALLOW_SERVICES
+              value: ntfy
+            # Attachments disabled — 0 bytes allowed, /attach stays unwritten.
+            - name: APPRISE_ATTACH_SIZE
+              value: "0"
+            # Special token (settings.py v2.4.0): rejects attachment URLs
+            # pointing at loopback/private/link-local/CGN addresses,
+            # including DNS-resolved ones. Belt-and-suspenders next to
+            # ATTACH_SIZE=0.
+            - name: APPRISE_ATTACH_REJECT_URL
+              value: internal
+            # ${NAME} template interpolation in configs OFF.
+            - name: APPRISE_ALLOW_TEMPLATES
+              value: "no"
+            # Locks configuration content: non-admin callers (including
+            # per-key users) can notify but not read/modify config. Per-key
+            # `user` access is then effectively `locked` for reads
+            # (Authentication.effective_config_access) — notifications
+            # unaffected. NOTE for U6: with the lock on, keys created via
+            # POST /auth/{key} default to `locked` when `access` is omitted —
+            # create config groups with EXPLICIT `user` access.
+            - name: APPRISE_CONFIG_LOCK
+              value: "yes"
+            # Origin allowlist for CSRF checks — required for HTTPS
+            # deployments (upstream: bundled nginx doesn't forward the
+            # original scheme, so without it Origin validation compares
+            # host:port only).
+            - name: APPRISE_TRUSTED_ORIGINS
+              value: https://apprise.taegost.com
+            # --- Sizing (not in R10; additions with reasons) ---
+            # Gunicorn workers. Upstream default is (2*CPU)+1, which scales
+            # with the NODE and would spawn a small army on shared homelab
+            # nodes; upstream's own hardened k8s example and README suggest
+            # "1" for lightweight usage. gevent workers are async, so 1
+            # worker still serves concurrent notifications.
+            - name: APPRISE_WORKER_COUNT
+              value: "1"
+            # supervisord-startup aligns nginx/gunicorn/Django timestamps to
+            # TZ (image default is Etc/UTC) — ET to match operator logs and
+            # the backup fleet's America/New_York convention.
+            - name: TZ
+              value: America/New_York
+          # startupProbe: supervisord must bring up nginx + gunicorn + the
+          # scheduler before /status answers. First boot has no migrations
+          # (stateful simple mode writes plain files), so a 60s budget is
+          # generous. httpGet probes — no exec-probe timeout concerns.
+          startupProbe:
+            httpGet:
+              path: /status
+              port: 8000
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 12
+          # readinessProbe/livenessProbe: the nginx override (ConfigMap
+          # above) answers these — see the header's PROBES vs AUTH note for
+          # what that does and does not prove.
+          readinessProbe:
+            httpGet:
+              path: /status
+              port: 8000
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /status
+              port: 8000
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            # Container-level half of the audited context (pod-level part
+            # above). No capabilities, no privilege drop, read-only rootfs —
+            # everything the stack writes goes to /config or /tmp.
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            # Config groups + per-key credentials + persistent store (KTD6).
+            - name: config
+              mountPath: /config
+            # pids, gunicorn socket, nginx temp dirs, runtime supervisord
+            # conf — the image relocates ALL writable temp paths here (KB
+            # entry). Disk-backed on purpose: upstream suggests Memory
+            # medium, but nginx allows 500M request bodies and a tmpfs /tmp
+            # would OOM the pod instead of filling disk.
+            - name: tmp
+              mountPath: /tmp
+            # subPath mount over the empty file the image touches at build —
+            # the upstream-documented override location. See the ConfigMap
+            # above for what it adds and why.
+            - name: nginx-override
+              mountPath: /etc/nginx/server-override.conf
+              subPath: server-override.conf
+              readOnly: true
+          resources:
+            # Python app (Django/gunicorn) + nginx + supervisord + scheduler
+            # + pruner. Limits stay under 1Gi, so the repo's memory-tier
+            # node affinity is deliberately NOT set.
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: config
+          persistentVolumeClaim:
+            claimName: apprise-config
+        - name: tmp
+          emptyDir: {}
+        - name: nginx-override
+          configMap:
+            name: apprise-nginx-override

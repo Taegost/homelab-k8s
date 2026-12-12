@@ -1,0 +1,72 @@
+# NetworkPolicy — apprise (plan R13)
+#
+# Ingress: Traefik only (both public routes on ingressroute-apprise.yaml hit
+# this pod through Traefik; kubelet probes are node-local and unaffected) on
+# the apprise service port ONLY (8000).
+#
+# Egress: kube-dns + the ntfy namespace on TCP 2586 ONLY. That one flow is
+# the entire point of this deployment: the Apprise config group publishes
+# notifications via ntfy://...@ntfy.ntfy.svc.cluster.local:2586/<topic>
+# (plan KTD7). No internet, no Postgres, nothing else — APPRISE_ALLOW_SERVICES
+# =ntfy and APPRISE_ATTACH_SIZE=0 (deployment-apprise.yaml) mean the app
+# needs no other destination.
+#
+# Cluster targets are namespaceSelectors, NEVER ipBlock to MetalLB IPs or
+# public URLs — calico cannot hairpin pod→Service-ExternalIP, so an ipBlock
+# to the cluster's public IP silently fails. Convention:
+# docs/solutions/runtime-errors/metallb-hairpin-networkpolicy-egress.md
+#
+# The apprise namespace does not exist until ArgoCD creates it
+# (CreateNamespace=true on apps/manifests/apprise.yaml); that is fine —
+# kubernetes.io/metadata.name is auto-set on every namespace, so the selector
+# matches from the namespace's first moment. The mirror admission already
+# exists on the ntfy side (networkpolicy-ntfy.yaml admits this namespace on
+# 2586, plan R13.D1).
+#
+# Structure reference: apps/fastcrw/networkpolicy-fastcrw.yaml (egress shape,
+# minus its internet block — apprise gets none)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: apprise
+  namespace: apprise
+spec:
+  podSelector:
+    matchLabels:
+      app: apprise
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Traefik pods — both public routes (ingressroute-apprise.yaml)
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - protocol: TCP
+          port: 8000
+  egress:
+    # DNS resolution (kube-dns)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # ntfy namespace — the Apprise→ntfy publish route (KTD7). Port-scoped to
+    # ntfy's service port; credential enforcement stays ntfy's job (apprise
+    # user, write-only ACL on the target topic).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ntfy
+      ports:
+        - protocol: TCP
+          port: 2586

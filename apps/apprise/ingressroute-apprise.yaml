@@ -1,0 +1,68 @@
+# IngressRoute — apprise (public, apprise.taegost.com)
+#
+# Lives in the apprise namespace (NOT traefik): apprise is publicly exposed
+# with a per-app certificate (certificate-apprise.yaml) — the mealie/manyfold
+# pattern. The TLS secret is issued into this same namespace so Traefik
+# resolves it without cross-namespace secret access.
+#
+# ROUTE ORDERING (hermes lesson — docs/solutions/runtime-errors/
+# hermes-agent-ingressroute-api-misroute.md): the SPECIFIC /notify route is
+# declared BEFORE the catch-all /; Traefik evaluates routes in declaration
+# order, so a reversed order would swallow /notify into the SSO-protected
+# route and machine clients (which cannot complete an SSO redirect) would
+# break. Same split pattern as prowlarr's /api route
+# (apps/arr-stack/prowlarr/ingressroute-prowlarr.yaml).
+#
+# The split (plan R9/KTD4):
+#   /notify — default-headers + apprise-notify-ratelimit, NO Authentik.
+#             Sources authenticate with per-key Basic credentials; forward-auth
+#             would answer them with an SSO redirect they cannot complete.
+#   /       — default-headers + authentik (forward-auth SSO). Covers the web
+#             UI and every admin/config route. The Authentik provider for
+#             apprise.taegost.com is a MANUAL UI step (plan U6, sequenced
+#             before Apprise verification) — until it exists this route fails
+#             forward-auth; that is expected, not a bug.
+#
+# kubelet probes never touch this route (they hit the pod directly on 8000,
+# exempted from the app's own auth by the nginx override documented in
+# deployment-apprise.yaml).
+#
+# default-headers (traefik namespace, cross-namespace reference) adds the
+# standard security headers — public route convention.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: apprise
+  namespace: apprise
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    # Route 1 (SPECIFIC, before the catch-all): machine notification path.
+    # Basic credentials only — no Authentik on this route, ever.
+    - match: Host(`apprise.taegost.com`) && PathPrefix(`/notify`)
+      kind: Rule
+      middlewares:
+        - name: default-headers
+          namespace: traefik
+        # Same namespace as this IngressRoute — no namespace key needed.
+        - name: apprise-notify-ratelimit
+      services:
+        - name: apprise
+          namespace: apprise
+          port: 8000
+    # Route 2 (catch-all): web UI + admin/config routes behind Authentik SSO.
+    - match: Host(`apprise.taegost.com`)
+      kind: Rule
+      middlewares:
+        - name: default-headers
+          namespace: traefik
+        - name: authentik
+          namespace: traefik
+      services:
+        - name: apprise
+          namespace: apprise
+          port: 8000
+  tls:
+    # Issued by certificate-apprise.yaml (this namespace).
+    secretName: apprise-taegost-com-tls
