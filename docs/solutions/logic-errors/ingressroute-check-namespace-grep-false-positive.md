@@ -58,37 +58,51 @@ Fix commit: `44ee1e6` — `fix(validate): classify IngressRoute internal routes 
 internal_missing=$(git diff --cached --name-only --diff-filter=ACMR | xargs -r grep -l "namespace: traefik" 2>/dev/null | xargs -r grep -L "default-whitelist" 2>/dev/null || true)
 ```
 
-**After** (current script): files are first narrowed to actual IngressRoutes by `kind: IngressRoute`, then the file's OWN `metadata.namespace` is YAML-parsed with python3/PyYAML; `default-whitelist` is required only when that parsed namespace equals `traefik`:
+**After** (current script): candidates are ALL staged `.yaml`/`.yml` files — no string prefilter at all — and one python3/PyYAML pass classifies every IngressRoute document in each file. Internal-ness is decided from the route document's OWN `metadata.namespace`; the public rule walks each public route's `middlewares` list:
 
 ```bash
-internal_missing=$(git diff --cached --name-only --diff-filter=ACMR | xargs -r grep -l "kind: IngressRoute" 2>/dev/null | python3 -c '
-import sys, yaml
-for path in sys.stdin:
-    path = path.strip()
-    if not path:
+py_out=$(git diff --cached --name-only --diff-filter=ACMR | python3 -c '
+import sys
+try:
+    import yaml
+except ImportError:
+    sys.stderr.write("FAIL: PyYAML not installed\n"); sys.exit(2)
+int_found, pub_found = [], []
+for line in sys.stdin:
+    path = line.strip()
+    if not path.endswith(".yaml") and not path.endswith(".yml"):
         continue
     try:
         docs = [d for d in yaml.safe_load_all(open(path)) if isinstance(d, dict)]
     except Exception:
         continue  # malformed YAML is the yaml-validity check'"'"'s job
+    file_text = open(path).read()
     for doc in docs:
         if doc.get("kind") != "IngressRoute":
             continue
         ns = (doc.get("metadata") or {}).get("namespace") or ""
-        if ns == "traefik" and "default-whitelist" not in open(path).read():
-            print(path)
-        break  # one IngressRoute per file by repo convention
-' 2>/dev/null || true)
+        if ns == "traefik":
+            if "default-whitelist" not in file_text and path not in int_found:
+                int_found.append(path)
+        else:
+            for route in (doc.get("spec") or {}).get("routes") or []:
+                for mw in route.get("middlewares") or []:
+                    if "whitelist" in str(mw.get("name", "")) and mw.get("namespace") != "traefik":
+                        if path not in pub_found:
+                            pub_found.append(path)
+for p in int_found: print("int:" + p)
+for p in pub_found: print("pub:" + p)
+') || py_rc=$?
 ```
 
-Two scoping changes, both deliberate:
+Four scoping decisions, all deliberate (the first two were the original fix; the last two closed holes a PR review found in it):
 
-1. **Kind-scoped file selection** — `grep -l "kind: IngressRoute"` replaces `grep -l "namespace: traefik"` as the file filter, so non-IngressRoute manifests (Deployments, etc.) that merely mention the traefik namespace are never classified at all.
-2. **Own-namespace parse** — internal-ness is decided from `metadata.namespace` of the route document itself, with a `break` after the first IngressRoute doc per file (repo convention: one resource per file) and malformed YAML deliberately skipped (that is `yaml-validity.sh`'s job).
+1. **Extension-only candidate selection** — the intermediate `grep -l "kind: IngressRoute"` prefilter was itself a bytes-not-YAML match: a quoted `kind: "IngressRoute"` never matched and escaped the check entirely. Selection is now by staged extension only; kind is decided by the parser.
+2. **Own-namespace parse** — internal-ness is decided from `metadata.namespace` of the route document itself. The original fix's `break` after the first IngressRoute doc per file ("one per file by convention") let a second, violating route hide behind a clean first one; every document is now evaluated.
+3. **Fail-closed interpreter contract** — the original wrapped the python stage in `2>/dev/null || true`, so a missing python3 or PyYAML left the violation list empty and reported PASS. Exit-code contract now: 0 = clean, 1 = violations, 2 = PyYAML missing; anything else fails the check outright. Per-file YAML parse errors remain skips (`yaml-validity.sh` owns syntax).
+4. **Public rule in the parser** — the public rule kept the old `grep -l "kind: IngressRoute" | grep -L "namespace: traefik"` pipeline, with the same quoted-kind hole plus an accidental exclusion: any file containing the string `namespace: traefik` (e.g. a middleware reference) silently left the whitelist check. The parser makes the sanctioned exception explicit instead — a public route violates only when it references a whitelist middleware WITHOUT the `namespace: traefik` qualifier (a dangling same-namespace reference to a middleware that lives in traefik). The hermes pattern (app-ns route that deliberately references `default-whitelist namespace: traefik` to restrict a public hostname to internal subnets) remains sanctioned, now on purpose.
 
-The public-route rule is untouched: an app-ns route referencing `default-headers` / `namespace: traefik` (the ntfy and mealie pattern) passes; a public route carrying bare `whitelist` with no traefik-namespace middleware reference still FAILs; the hermes pattern (app-ns route that explicitly references `default-whitelist namespace: traefik` to restrict a public hostname to internal subnets) remains the sanctioned exception.
-
-**Prevention** commit: `21d6a55` — `test(validate): ingressroute-check harness + verify-round doc fixes`. New POSIX sh harness `tests/test-ingressroute-check.sh` (~2 s, 7 throwaway fixture repos) pinning the check's behavior:
+**Prevention** commit: `21d6a55` — `test(validate): ingressroute-check harness + verify-round doc fixes`. New POSIX sh harness `tests/test-ingressroute-check.sh` (~2 s, 9 throwaway fixture repos) pinning the check's behavior:
 
 1. traefik-ns IngressRoute without `default-whitelist` → FAIL, rc 1;
 2. traefik-ns IngressRoute with `default-whitelist` → PASS;
@@ -96,7 +110,9 @@ The public-route rule is untouched: an app-ns route referencing `default-headers
 4. app-ns route with `default-whitelist` + traefik-ns ref (hermes pattern) → PASS;
 5. app-ns route with bare whitelist and no traefik ref → FAIL via the public rule;
 6. Deployment manifest containing the literal string `namespace: traefik` → PASS (kind-scoping);
-7. staged Certificate → WARN only, rc 0.
+7. staged Certificate → WARN only, rc 0;
+8. quoted `kind: "IngressRoute"` (internal, no whitelist) → FAIL — escapes a bytes-match prefilter, not the parser;
+9. two IngressRoute docs in one file, first public-clean, second internal without whitelist → FAIL — the old `break` passed this.
 
 Harness skeleton (helpers + one case), so the next check-script harness copies the pattern:
 

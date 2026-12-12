@@ -10,11 +10,11 @@ SCRIPTS="$REPO_ROOT/.claude/skills/homelab-validate/scripts"
 # Only run if YAML files are staged — or one of the repo test suite's
 # non-YAML triggers is: committing a change to any tests/ harness must
 # re-run the suite that asserts it (item 15 gates on the same set), and the
-# two content-selecting check scripts (cronjob-schedule-check,
-# db-version-pin-check) carry their trigger logic inside themselves,
-# so either being staged must re-run the suite too. None of these is YAML,
-# so the YAML filter alone would never see them.
-STAGED=$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.ya?ml$|^tests/|cronjob-schedule-check\.sh$|db-version-pin-check\.sh$' || true)
+# three content-selecting check scripts (cronjob-schedule-check,
+# db-version-pin-check, ingressroute-check) carry their trigger logic
+# inside themselves, so any of them being staged must re-run the suite too.
+# None of these is YAML, so the YAML filter alone would never see them.
+STAGED=$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.ya?ml$|^tests/|cronjob-schedule-check\.sh$|db-version-pin-check\.sh$|ingressroute-check\.sh$' || true)
 if [ -z "$STAGED" ]; then
   exit 0
 fi

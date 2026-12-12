@@ -107,9 +107,9 @@ Do not assume context is current. Read the actual files.
 
 A git pre-commit hook at `.githooks/pre-commit` runs the full validation
 suite automatically. It fires on every commit that touches `.yaml` or `.yml`
-files, any `tests/` harness, or either content-selecting check script
-(`cronjob-schedule-check.sh`, `db-version-pin-check.sh`). The hook
-blocks the commit if any check fails.
+files, any `tests/` harness, or one of the three content-selecting check
+scripts (`cronjob-schedule-check.sh`, `db-version-pin-check.sh`,
+`ingressroute-check.sh`). The hook blocks the commit if any check fails.
 
 **One-time setup (per clone):**
 ```bash

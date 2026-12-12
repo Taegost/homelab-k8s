@@ -18,10 +18,18 @@
 # traefik-namespace middleware reference (the escape hatch that lets
 # hermes-style internal-restricted public hostnames pass).
 #
-# NOT covered by any case: multi-doc files holding more than one
-# IngressRoute (repo convention is one resource per file) and malformed
-# YAML (yaml-validity.sh's job — the check deliberately skips files that
-# fail to parse).
+# ALSO PINNED: candidate selection is by staged extension only (.yaml/.yml),
+# with IngressRoutes chosen by the PARSED kind. The old grep prefilter for
+# "kind: IngressRoute" let a quoted kind: "IngressRoute" file escape the
+# check entirely (case 8), and the old break after the first IngressRoute
+# document in a file skipped every later one (case 9: first doc public-clean,
+# second doc internal without whitelist — the file must FAIL).
+#
+# NOT covered by any case: malformed YAML (yaml-validity.sh's job — the
+# check deliberately skips files that fail to parse) and the fail-closed
+# interpreter contract (missing python3/PyYAML must hard-FAIL the check,
+# not skip it — not simulable here without hiding python3/git from the
+# script under test, which would fail for the wrong reason).
 #
 # ISOLATION (no real-repo mutation):
 #   - The check derives its file set from `git diff --cached` against cwd,
@@ -44,7 +52,7 @@
 #
 # Usage: ./tests/test-ingressroute-check.sh   (the pre-commit hook
 #        invokes it as `bash tests/test-ingressroute-check.sh`)
-# Runtime budget: ~2 seconds on one core (7 fixture repos).
+# Runtime budget: ~2 seconds on one core (9 fixture repos).
 
 set -u
 
@@ -315,6 +323,74 @@ stage certificate-app.yaml
 run_check
 a_rc 0 "$RC" "case 7"
 a_grep "WARN: per-app Certificate(s) found" "$OUTF" "case 7"
+end_case
+
+# --- Case 8: QUOTED kind — selected by the parser, not by string match --------
+
+begin_case "quoted kind IngressRoute (internal, no whitelist) fails"
+mkfixture c8
+cat > quoted-kind-route.yaml <<'EOF'
+apiVersion: traefik.io/v1alpha1
+kind: "IngressRoute"
+metadata:
+  name: quoted-internal
+  namespace: traefik
+spec:
+  routes:
+    - match: Host(`quoted.example.com`)
+      kind: Rule
+      middlewares:
+        - name: default-headers
+      services:
+        - name: quoted
+          port: 80
+EOF
+stage quoted-kind-route.yaml
+run_check
+a_rc 1 "$RC" "case 8"
+a_grep "FAIL: internal IngressRoute(s) missing default-whitelist middleware" "$OUTF" "case 8"
+a_grep "quoted-kind-route.yaml" "$OUTF" "case 8"
+end_case
+
+# --- Case 9: TWO IngressRoute documents in one file — every doc checked -------
+
+begin_case "second IngressRoute doc in a file is checked (first doc public-clean)"
+mkfixture c9
+cat > multi-route.yaml <<'EOF'
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: public-doc
+  namespace: public-app
+spec:
+  routes:
+    - match: Host(`public.example.com`)
+      kind: Rule
+      middlewares:
+        - name: default-headers
+          namespace: traefik
+      services:
+        - name: public-app
+          port: 80
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: internal-doc
+  namespace: traefik
+spec:
+  routes:
+    - match: Host(`internal-doc.example.com`)
+      kind: Rule
+      services:
+        - name: internal-thing
+          port: 80
+EOF
+stage multi-route.yaml
+run_check
+a_rc 1 "$RC" "case 9"
+a_grep "FAIL: internal IngressRoute(s) missing default-whitelist middleware" "$OUTF" "case 9"
+a_grep "multi-route.yaml" "$OUTF" "case 9"
 end_case
 
 # --- Summary ------------------------------------------------------------------
