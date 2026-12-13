@@ -705,7 +705,11 @@ Authentik is the primary SSO layer, deployed as raw manifests in `apps/authentik
   Traefik auth middleware needed on their routes
 
 **Forward-auth provider modes** (set per provider in the Authentik UI when
-creating it):
+creating it). The wizard's Mode field **defaults to `Proxy`** (reverse proxy —
+the outpost itself dials the app). Leaving that default breaks any app whose
+NetworkPolicy admits ingress only from the `traefik` namespace — symptom:
+`Bad Gateway / Error proxying to upstream server: dial tcp …: connect:
+connection refused`. Always set Mode explicitly:
 
 - **Apps on `*.diceninjagaming.com`** (arr stack) → **domain-level** forward
   auth. The login redirect lands on `authentik.diceninjagaming.com` (whose

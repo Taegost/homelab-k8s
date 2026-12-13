@@ -202,13 +202,25 @@ catch-all route fails forward-auth and the admin UI is unreachable; the
 `/notify` API route works regardless.
 
 1. Log into the Authentik admin interface.
-2. **Applications → Providers → Create.** Type: **Proxy Provider**,
-   mode **Forward auth (single application)**. Name: `apprise`.
-   External host: `https://apprise.taegost.com`. Internal host:
-   `http://apprise.apprise.svc.cluster.local:8000` — in forward-auth mode
-   the outpost never proxies to it (Traefik routes the traffic), but set
-   the real in-cluster backend anyway. Authentication flow: the same one
-   the other forward-auth apps use.
+2. **Applications → Providers → Create → Proxy Provider.** The form has
+   two separate choices, and the second is the one that matters:
+   - **Mode: `Forward auth (single application)`.** The form **defaults
+     to `Proxy`** (reverse-proxy, where the outpost itself connects to
+     the app) — leaving that default in place breaks this app: the
+     apprise NetworkPolicy admits ingress only from the traefik
+     namespace, so a Proxy-mode outpost is rejected with exactly
+     `Bad Gateway — Error proxying to upstream server: dial tcp
+     …:8000: connect: connection refused`. In forward-auth mode the
+     outpost only answers Traefik's auth checks and never dials the app.
+   - **Authorization flow**: the same one the other forward-auth apps use.
+   - Name: `apprise`. External host: `https://apprise.taegost.com`.
+   - Internal host: `http://apprise.apprise.svc.cluster.local:8000` —
+     unused in forward-auth mode (Traefik routes the traffic), but set
+     the real in-cluster backend anyway.
+
+   If the provider already exists in Proxy mode, edit it
+   (Applications → Providers → `apprise`) and switch Mode — no need to
+   delete and recreate.
 3. **Applications → Applications → Create.** Name: `Apprise`, slug:
    `apprise`, provider: the one just created.
 4. Assign the application to the embedded outpost: **Applications →
