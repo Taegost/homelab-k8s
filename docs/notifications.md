@@ -30,7 +30,6 @@ flowchart TB
     TRAEFIK["Traefik websecure :443"]
     NTFY["ntfy (1 replica, no PVC)"]
     APPRISE["Apprise API (1 replica, /config PVC)"]
-    AUTH["Authentik forward-auth"]
     PG[("CNPG Postgres -rw")]
     SMB[("Unraid SMB backups")]
     BACKUP["ntfy db-backup CronJob"]
@@ -39,9 +38,8 @@ flowchart TB
   EXT -->|"Basic per-key, apprise.taegost.com/notify/{key}"| TRAEFIK
   PHONE -->|"login + SSE streams"| TRAEFIK
   TRAEFIK --> NTFY
-  TRAEFIK -->|"/notify/{key} (rateLimit, no SSO)"| APPRISE
-  TRAEFIK -->|"UI routes"| AUTH
-  AUTH -.->|"forward-auth"| APPRISE
+  TRAEFIK -->|"/notify/{key} (rateLimit, per-key Basic)"| APPRISE
+  TRAEFIK -->|"UI routes (admin Basic login)"| APPRISE
   APPRISE -->|"ntfy:// in-cluster svc, apprise user"| NTFY
   NTFY -->|"database-url (all state)"| PG
   PG -.->|"pg_dump reads"| BACKUP
@@ -77,7 +75,7 @@ issue #105).
 | ntfy ingress | `ntfy.taegost.com` → cert `ntfy-taegost-com-tls`, default-headers, **no Authentik ever** — topics are served at arbitrary root paths, so no route split can separate machine traffic from a UI to guard, and non-browser clients cannot complete an SSO redirect |
 | Apprise API | `caronc/apprise:2.4.0`, 1 replica, **Recreate** (RWO PVC), namespace `apprise` |
 | Apprise state | Longhorn PVC `apprise-config` (1Gi) at `/config` — config groups + per-key credentials, **plaintext, secret material** (below) |
-| Apprise ingress | `/notify` prefix route (rate-limited, no SSO) **before** the catch-all route (Authentik forward-auth) — ordering is load-bearing |
+| Apprise ingress | `/notify` prefix route (rate-limited) **before** the catch-all route — ordering is load-bearing; **no Authentik** — the app's own Basic auth is the only login layer (one global auth switch + no SSO support upstream means forward-auth could only stack a second prompt) |
 | Public DNS | Both hostnames listed in the aws-ddns `DOMAIN` env for `taegost.com` |
 | Backups | CronJob `ntfy-db-backup` in namespace `postgres`, 04:30 ET (see [postgres-backups.md](postgres-backups.md)) |
 
@@ -194,41 +192,37 @@ ntfy` against a **fresh, empty database** rebuilds identical users,
 tokens, and ACLs from git. Only the 12h message cache is genuinely
 database state.
 
-### Admin access to Apprise (Authentik — manual, one-time)
+### Admin access to Apprise (native login — no Authentik)
 
-The Authentik provider for `apprise.taegost.com` is a **manual step** —
-there is no blueprint in-repo. Until it exists, the Apprise
-catch-all route fails forward-auth and the admin UI is unreachable; the
-`/notify` API route works regardless.
+Apprise is **not** behind Authentik, on purpose — the same single-layer
+model as ntfy. apprise-api v2.4.0 has exactly one global auth switch
+(`APPRISE_AUTH_REQUIRED`) that gates the admin login and every per-key
+credential together, and offers no SSO/OIDC/trusted-header support (HTTP
+Basic only). Forward-auth in front of it could not replace the app login
+— switching the app auth off also disables the per-key `/notify`
+credentials — so it could only ever stack a second password prompt on the
+UI. One layer: the app's own.
 
-1. Log into the Authentik admin interface.
-2. **Applications → Providers → Create.** Type: **Proxy Provider**,
-   mode **Forward auth (single application)**. Name: `apprise`.
-   External host: `https://apprise.taegost.com`. Authentication flow: the
-   same one the other forward-auth apps use.
-3. **Applications → Applications → Create.** Name: `Apprise`, slug:
-   `apprise`, provider: the one just created.
-4. Assign the application to the embedded outpost: **Applications →
-   Outposts → edit the embedded outpost → select Apprise under
-   Applications.** No outpost deployment is needed — the Traefik
-   middleware (`apps/traefik/middlewares/middleware-authentik.yaml`)
-   points at the embedded outpost on `authentik-server.authentik.svc:9000`.
-5. Verify: a fresh browser session hitting
-   `https://apprise.taegost.com/` redirects to Authentik, and after SSO
-   the Apprise UI prompts for its own admin login (the `APPRISE_USER` /
-   `APPRISE_PASSWORD` pair from `sealedsecret-apprise.yaml`).
+1. Browse to `https://apprise.taegost.com/`.
+2. Log in with the admin credentials — the `APPRISE_USER` /
+   `APPRISE_PASSWORD` pair from `sealedsecret-apprise.yaml`. Browsers
+   cache Basic credentials for the session, so this is one prompt per
+   browser session, not per page.
+3. Cleanup from the earlier two-layer setup: if an Authentik provider and
+   application named `apprise` still exist, delete both in the Authentik
+   admin UI (Applications → Providers, Applications → Applications).
+   Nothing in-repo references them anymore.
 
-Authentik SSO guards the route; Apprise's own Basic auth still applies
-behind it. Two layers, deliberately — the proxy layer keeps anonymous
-traffic off the app, the app layer enforces admin vs per-key access
-inside it.
+`STRICT_MODE=yes` keeps the app's own authentication rate limits tight;
+the `/notify` route adds the Traefik `apprise-notify-ratelimit` middleware
+on top (see the rate-limit stack gotcha below).
 
 ### Creating a config group (per-source, in the Apprise UI)
 
 Each Apprise-routed source gets one config group (`{key}`) with **per-key
 credentials in `user` access mode**:
 
-1. Open the Apprise UI (past Authentik + admin login), create a
+1. Open the Apprise UI (admin login), create a
    configuration with the source's key name.
 2. Add the destination URL:
    `ntfy://<apprise-user>:<apprise-password>@ntfy.ntfy.svc.cluster.local:2586/<topic>`

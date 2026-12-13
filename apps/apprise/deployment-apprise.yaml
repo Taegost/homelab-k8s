@@ -69,9 +69,12 @@ data:
     # Kubelet probe exemption: GET /status is 401-gated by the app's
     # Django GlobalAuthMiddleware under APPRISE_AUTH_REQUIRED=yes, and kubelet
     # httpGet probes cannot send credentials. These exact-match locations
-    # answer 200 from nginx itself — inside the pod network only (Traefik's
-    # Authentik middleware still guards /status from the outside). Trade-off
-    # documented in deployment-apprise.yaml's header.
+    # answer 200 from nginx itself. NOTE (2026-12-12): with Authentik
+    # removed from the IngressRoute these locations now answer
+    # unauthenticated from outside too — they return a bare "OK" liveness
+    # marker and nothing else (every other path still 401s without Basic
+    # credentials), which is the accepted trade for pod-direct kubelet
+    # probes.
     location = /status {
         access_log off;
         default_type text/plain;

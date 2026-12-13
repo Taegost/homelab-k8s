@@ -8,30 +8,24 @@
 # ROUTE ORDERING (hermes lesson — docs/solutions/runtime-errors/
 # hermes-agent-ingressroute-api-misroute.md): the SPECIFIC /notify route is
 # declared BEFORE the catch-all /; Traefik evaluates routes in declaration
-# order, so a reversed order would swallow /notify into the SSO-protected
-# route and machine clients (which cannot complete an SSO redirect) would
-# break. Same split pattern as prowlarr's /api route
-# (apps/arr-stack/prowlarr/ingressroute-prowlarr.yaml).
+# order, so a reversed order would swallow /notify into the catch-all and
+# lose the notify-specific rate-limit middleware. Same split pattern as
+# prowlarr's /api route (apps/arr-stack/prowlarr/ingressroute-prowlarr.yaml).
 #
-# The split:
-#   /notify — default-headers + apprise-notify-ratelimit, NO Authentik.
-#             Sources authenticate with per-key Basic credentials; forward-auth
-#             would answer them with an SSO redirect they cannot complete.
-#   /outpost.goauthentik.io/ — authentik-server:9000, NO middlewares.
-#             Forward-auth single-application mode redirects the browser to
-#             /outpost.goauthentik.io/... on the APPLICATION host; those
-#             callback/sign-out endpoints are served by the outpost embedded
-#             in authentik-server, not by Apprise — without this route the
-#             SSO redirect 404s into Apprise. Must be reachable pre-auth.
-#   /       — default-headers + authentik (forward-auth SSO). Covers the web
-#             UI and every admin/config route. The Authentik provider for
-#             apprise.taegost.com is a MANUAL UI step (create it before
-#             Apprise verification) — until it exists this route fails
-#             forward-auth; that is expected, not a bug.
+# NO AUTHENTIK HERE — DELIBERATE (2026-12-12), the same single-layer model
+# as ntfy (docs/notifications.md → Admin access to Apprise). apprise-api
+# has exactly one global auth switch (APPRISE_AUTH_REQUIRED) that gates the
+# admin login AND every per-key /notify credential together, and offers no
+# SSO/OIDC/trusted-header support — HTTP Basic only. Forward-auth in front
+# could not REPLACE the app login (switching the app auth off also disables
+# the per-key /notify credentials), so it could only stack a second
+# password prompt on the UI — explicitly rejected. The app's own auth is
+# the only login: UI/admin routes = admin Basic login, /notify = per-key
+# Basic + rate limit. STRICT_MODE=yes keeps auth rate limits tight.
 #
-# kubelet probes never touch this route (they hit the pod directly on 8000,
-# exempted from the app's own auth by the nginx override documented in
-# deployment-apprise.yaml).
+# kubelet probes never touch these routes (they hit the pod directly on
+# 8000, exempted from the app's own auth by the nginx override documented
+# in deployment-apprise.yaml).
 #
 # default-headers (traefik namespace, cross-namespace reference) adds the
 # standard security headers — public route convention.
@@ -57,26 +51,14 @@ spec:
         - name: apprise
           namespace: apprise
           port: 8000
-    # Route 2: Authentik embedded-outpost endpoints on the app host.
-    # Forward-auth single-application mode redirects the browser to
-    # /outpost.goauthentik.io/... on apprise.taegost.com — the callback and
-    # sign-out endpoints live on the outpost embedded in
-    # authentik-server:9000, not in Apprise; without this route the SSO
-    # redirect 404s into Apprise. No middlewares: the outpost must be
-    # reachable BEFORE authentication completes.
-    - match: Host(`apprise.taegost.com`) && PathPrefix(`/outpost.goauthentik.io/`)
-      kind: Rule
-      services:
-        - name: authentik-server
-          namespace: authentik
-          port: 9000
-    # Route 3 (catch-all): web UI + admin/config routes behind Authentik SSO.
+    # Route 2 (catch-all): web UI + admin/config routes. The app's own
+    # Basic auth (admin login) is the ONLY auth layer — no Authentik
+    # middleware here; see the header comment for why forward-auth was
+    # removed (2026-12-12).
     - match: Host(`apprise.taegost.com`)
       kind: Rule
       middlewares:
         - name: default-headers
-          namespace: traefik
-        - name: authentik
           namespace: traefik
       services:
         - name: apprise

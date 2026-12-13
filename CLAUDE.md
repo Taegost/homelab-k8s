@@ -297,7 +297,7 @@ homelab-k8s/
 ├── apps/
 │   ├── manifests/                # One ArgoCD Application manifest per app
 │   ├── argocd/                   # ArgoCD install manifest + IngressRoute + ConfigMap
-│   ├── apprise/                  # Apprise API notification router (Apprise→ntfy; /notify per-key Basic, SSO UI)
+│   ├── apprise/                  # Apprise API notification router (Apprise→ntfy; native Basic login only — no Authentik)
 │   ├── arr-stack/                # *arr media stack (Bazarr, NeutArr, Prowlarr, etc.)
 │   ├── authentik/                # Authentik SSO — server, worker, Redis, LDAP outpost
 │   ├── aws-ddns/                 # AWS Dynamic DNS updater
@@ -705,26 +705,34 @@ Authentik is the primary SSO layer, deployed as raw manifests in `apps/authentik
   Traefik auth middleware needed on their routes
 
 **Forward-auth provider modes** (set per provider in the Authentik UI when
-creating it):
+creating it). The wizard's Mode field **defaults to `Proxy`** (reverse proxy —
+the outpost itself dials the app). Leaving that default breaks any app whose
+NetworkPolicy admits ingress only from the `traefik` namespace — symptom:
+`Bad Gateway / Error proxying to upstream server: dial tcp …: connect:
+connection refused`. Always set Mode explicitly:
 
 - **Apps on `*.diceninjagaming.com`** (arr stack) → **domain-level** forward
   auth. The login redirect lands on `authentik.diceninjagaming.com` (whose
   IngressRoute already routes the whole host to `authentik-server:9000`) and
   the session cookie is scoped to the shared parent domain — no per-app
   routing needed.
-- **Apps on any other domain** (e.g. `apprise.taegost.com`) →
-  **single-application** forward auth. A browser rejects a
-  `Domain=taegost.com` cookie set by the `diceninjagaming.com` auth host, so
-  the login flow must run on the app's own host: each such app's
-  IngressRoute needs a `PathPrefix(`/outpost.goauthentik.io/`)` route to
-  `authentik-server:9000` **before** its catch-all (pattern:
-  `apps/apprise/ingressroute-apprise.yaml`). Without it the SSO redirect
-  404s into the app and login never completes.
+- **Apps on any other domain** → **single-application** forward auth. A
+  browser rejects a `Domain=taegost.com` cookie set by the
+  `diceninjagaming.com` auth host, so the login flow must run on the app's
+  own host: each such app's IngressRoute needs a
+  `PathPrefix(`/outpost.goauthentik.io/`)` route to `authentik-server:9000`
+  **before** its catch-all. Without it the SSO redirect 404s into the app
+  and login never completes. No live instance currently — apprise dropped
+  Authentik on 2026-12-12 (one global auth switch + no SSO support upstream
+  means forward-auth could only stack a second password prompt; single
+  layer = the app's own login, the ntfy model).
 - Domain-level for `taegost.com` (a second authentik hostname + brand +
-  cookie domain) was evaluated 2026-12-13 and deferred: one SSO app doesn't
-  justify a second public SSO endpoint. Revisit when a second
-  `*.taegost.com` app needs Authentik — at that point the shared login and
-  dropped per-app stanzas start paying for the setup.
+  cookie domain) was evaluated 2026-12-12 and deferred — apprise has since
+  moved to native auth, so there are currently **zero** SSO apps on
+  `*.taegost.com` and nothing justifies a second public SSO endpoint.
+  Revisit when the first `*.taegost.com` app actually needs Authentik — at
+  that point the shared login and dropped per-app stanzas start paying for
+  the setup.
 
 ---
 
