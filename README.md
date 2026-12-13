@@ -71,7 +71,7 @@ The cluster runs **multiple combined control-plane/worker nodes** for high avail
 
 | Application | Purpose | Namespace |
 |-------------|---------|-----------|
-| [Apprise API](https://github.com/caronc/apprise-api) | Notification router — forwards Apprise-speaking sources to the ntfy hub (per-key Basic, SSO admin UI) | `apprise` |
+| [Apprise API](https://github.com/caronc/apprise-api) | Notification router — forwards Apprise-speaking sources to the ntfy hub (per-key Basic, native admin login — no SSO) | `apprise` |
 | [Arr stack](https://wiki.servarr.com/) | Media automation (Sonarr, Radarr, Prowlarr, etc) | `arr-stack` |
 | [Authentik](https://goauthentik.io/) | Identity provider — SSO, LDAP, ForwardAuth | `authentik` |
 | AWS DDNS | Route53 dynamic DNS updater (custom image) | `aws-ddns` |
