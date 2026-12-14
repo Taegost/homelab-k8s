@@ -20,8 +20,9 @@ container starts as **root with an s6-overlay v3 supervisor as PID 1**, the
 shipped venv at `/opt/hermes/.venv` is sealed (manual mutations are reverted
 by `hermes pm repair`), and third-party tools are no longer baked in — they
 install at runtime as plugins into the persistent data volume. The Deployment
-currently pins `taegost/hermes-agent:v3.0.0` (Hermes v1.0.2); the root + s6
-runtime model below is unchanged in v3.
+currently runs `taegost/hermes-agent:v3` — the mutable major tag, pointing at
+the v3.0.0 build (Hermes v1.0.2); the root + s6 runtime model below is
+unchanged in v3.
 
 **Custom image repo:** [github.com/Taegost/hermes-agent](https://github.com/Taegost/hermes-agent)
 
@@ -53,18 +54,19 @@ kubectl exec -n hermes-agent deployment/hermes-agent -- hermes plugins install h
 Requires `HONCHO_API_KEY` (already in the manifest). Run this after the
 first v2 deploy.
 
-**Image pull policy (split tag model):** the two Deployments intentionally
-differ.
+**Image pull policy:** both Deployments use the same model — a mutable major
+tag with `imagePullPolicy: Always`.
 
-- **Agent:** `taegost/hermes-agent:v3.0.0` is an immutable full-semver tag, so
-  the Deployment sets `imagePullPolicy: IfNotPresent` — `Always` on an
-  immutable tag would re-pull the same digest pointlessly. Agent upgrades are
-  manifest bumps visible in git, not silent weekly auto-rolls.
+- **Agent:** `taegost/hermes-agent:v3` is a mutable tag (moved from `v2` in
+  the 2026-12-13 cutover; points at the v3.0.0 build as of that date).
+  `Always` pulls the current build on every (re)start.
 - **Sandbox:** `taegost/hermes-sandbox:v1` is a mutable tag that weekly CI
   rebuilds move in-place, so its Deployment keeps `imagePullPolicy: Always` and
-  pulls the current build on every (re)start. ArgoCD sees no diff when the tag
-  moves and won't restart the pod — a sandbox roll requires an explicit
-  `kubectl rollout restart deployment/hermes-agent-sandbox -n hermes-agent`.
+  pulls the current build on every (re)start.
+- Because both tags are mutable, ArgoCD sees no diff when either moves and
+  won't restart the pod — rolling to a newer build behind the same tag requires
+  an explicit `kubectl rollout restart deployment/<name> -n hermes-agent`
+  (`hermes-agent` or `hermes-agent-sandbox`).
 
 Temporary registry outages don't block startup in either case — containerd
 falls back to the cached image.
@@ -108,12 +110,12 @@ falls back to the cached image.
   `dashboard:` — v0.22.x validates `X-Forwarded-*` headers against that list
   and does not trust another container's address by default.
 
-**Upgrade notes (v2 → v3):** Hermes v0.23.4 → v1.0.2, image `v2` → `v3.0.0`
-(2026-12-13 Webapp cutover).
+**Upgrade notes (v2 → v3):** Hermes v0.23.4 → v1.0.2, image `v2` → `v3`
+(2026-12-13 Webapp cutover; `v3` = v3.0.0 build at cutover time).
 
-- **Image pin semantics change:** `v3.0.0` is an immutable full-semver tag
-  with `imagePullPolicy: IfNotPresent` — future agent upgrades are manifest
-  bumps, not weekly auto-rolls (the sandbox keeps the mutable-`v1` model; see
+- **Tag model unchanged from v2:** `v3` is mutable with
+  `imagePullPolicy: Always` — wrapper rebuilds auto-roll on the next (re)start
+  with no manifest bump (same model as the sandbox's `v1`; see
   "Image pull policy" above).
 - **First-boot config migration mutates the PVC:** v1.0.2 migrates
   `config.yaml` (and `.env`) on first boot, writing timestamped backups next

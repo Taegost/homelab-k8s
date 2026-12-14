@@ -148,7 +148,7 @@ The `hermes-sandbox` result is the same value Docker Hub shows on the tag page, 
 
 ## Related
 
-- `apps/hermes-agent/README.md` → "Image pull policy (split tag model)" — explains why the mutable `v1` tag needs `Always` but not how to verify what `v1` currently points to; this doc is the how.
+- `apps/hermes-agent/README.md` → "Image pull policy" — explains why the mutable tags (`v3` agent, `v1` sandbox) need `Always` but not how to verify what a mutable tag currently points to; this doc is the how.
 - `docs/solutions/conventions/hermes-agent-ssh-sandbox-deployment-pattern.md` — the sandbox pattern behind the mutable-tag model.
 - `docs/solutions/best-practices/fastcrw-major-version-upgrade-traps.md` — related image-verification friction under a major upgrade.
 - `docs/plans/2026-12-13-002-feat-hermes-v1-0-2-webapp-cutover-plan.md` and its origin brief prescribe `docker manifest inspect` for their digest-check steps — when executing such steps, use the registry-API method above (the plans' recorded digests were confirmed byte-identical via this method on 2026-12-13).

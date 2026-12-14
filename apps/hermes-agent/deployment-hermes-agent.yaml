@@ -70,19 +70,20 @@ spec:
               mountPath: /ssh-keys
       containers:
         - name: hermes-agent
-          image: taegost/hermes-agent:v3.0.0
-          # Immutable version pin — v3.0.0 is a full-semver tag that never
-          # moves, so IfNotPresent suffices: Always on an immutable tag would
-          # re-pull the same digest pointlessly. This changes the upgrade
-          # model: future agent upgrades are manifest bumps visible in git,
-          # not silent weekly auto-rolls.
+          image: taegost/hermes-agent:v3
+          # Always pull on restart — the v3 tag is mutable (updated in-place
+          # when the wrapper image is rebuilt), same convention the v2 tag
+          # used. Without this, kubelet caches the image and never picks up
+          # newer builds with the same tag. v3 currently points at the
+          # v3.0.0 build (Hermes v1.0.2, digest sha256:d6dc370c…, verified
+          # 2026-12-13 — identical to the v3.0.0 tag).
           #
           # ROLLBACK (R9.D1/R9.D2): swap the tag back to v2 (verified unmoved,
           # still the v2.1.0 build) AND revert BOTH public-host routes that
           # target 9120 — the catch-all AND /api in
           # ingressroute-hermes-agent.yaml — back to 9119. A v2 image serves
           # no Webapp listener, so either unreverted route 502s.
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: Always
           args: ["gateway", "run"]
           ports:
             - name: dashboard
@@ -188,9 +189,9 @@ spec:
             # dashboard) to the hermes user (uid 10000) themselves. The
             # capability set below is the empirically verified minimum for
             # that root bootstrap on v2.0.0 (cap-drop ALL + these adds +
-            # no-new-privileges boots and runs all services). v3.0.0 (Hermes
-            # v1.0.2) keeps the same root+s6 bootstrap — set carried forward
-            # unchanged in the 2026-12-13 rollover.
+            # no-new-privileges boots and runs all services). v3 (v3.0.0
+            # build, Hermes v1.0.2) keeps the same root+s6 bootstrap — set
+            # carried forward unchanged in the 2026-12-13 rollover.
             runAsUser: 0
             runAsGroup: 0
             runAsNonRoot: false
