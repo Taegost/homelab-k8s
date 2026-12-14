@@ -1,6 +1,6 @@
 # NetworkPolicy — hermes-agent
 #
-# Allows ingress only from Traefik (dashboard, API, webhook ports).
+# Allows ingress only from Traefik (dashboard, API, webhook, webapp ports).
 # All other ingress is denied. Egress is unrestricted — the agent needs
 # access to LiteLLM, Authentik, and external services.
 apiVersion: networking.k8s.io/v1
@@ -29,3 +29,5 @@ spec:
           port: 8642
         - protocol: TCP
           port: 8644
+        - protocol: TCP
+          port: 9120

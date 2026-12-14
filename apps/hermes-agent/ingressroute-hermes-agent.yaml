@@ -1,23 +1,40 @@
-# IngressRoute — hermes.taegost.com
+# IngressRoute — hermes.taegost.com (public host)
 #
-# Hermes runs two separate HTTP servers in the same container:
+# Hermes v1.0.2 runs FOUR separate HTTP servers in the same container:
 #
-# - Dashboard (port 9119) — web UI + internal API endpoints
-#   - /api/sessions, /api/auth/ws-ticket, /api/config, /api/keys
-#   - Authenticated via OIDC (Authentik session cookies)
+# - Webapp (port 9120) — NEW in v1.0.2: the Desktop-in-a-browser UI, served
+#   by the gateway. Owns the host catch-all AND /api (the SPA's same-origin
+#   API calls — /api/status, /api/auth/me, /api/ws). Sign-in via the
+#   self_hosted OIDC provider registered by the HERMES_DASHBOARD_OIDC_* env
+#   block in deployment-hermes-agent.yaml (no password provider). The
+#   listener itself is enabled via webapp.enabled in /opt/data/config.yaml.
+#
+# - Dashboard (port 9119) — DEPRECATED; serves NO route on this host
+#   anymore. Rehomed to internal-only hermes-dashboard.taegost.com —
+#   see ingressroute-hermes-dashboard.yaml (traefik namespace, wildcard
+#   cert). Kept running through the validation window as the fallback.
 #
 # - API Server (port 8642) — OpenAI-compatible API + Jobs API
-#   - /v1/chat/completions, /v1/models, /v1/capabilities, /v1/runs
+#   - /v1/chat/completions, /v1/responses, /v1/models, /v1/capabilities, /v1/runs
 #   - /api/v1/*, /api/jobs/*
 #   - Authenticated via API_SERVER_KEY Bearer token
 #
 # - Webhook adapter (port 8644) — inbound webhooks
 #   - /webhooks/*
-#   - Public (default-headers), verified via WEBHOOK_SECRET HMAC
+#   - The only PUBLIC route (default-headers), verified via WEBHOOK_SECRET
+#     HMAC. Every other route on this host sits behind default-whitelist
+#     (internal subnets only) — "public host" means public DNS + cert, not
+#     public access.
 #
 # Traefik evaluates routes in order — more specific paths must come first.
-# /api/v1 and /api/jobs are API server endpoints; everything else under
-# /api belongs to the dashboard.
+# /api/v1 and /api/jobs (API server) are carved out ahead of /api (Webapp
+# backend) so the Webapp route cannot shadow them. /v1 → 8642 closes the
+# old gap where /v1/* fell into the catch-all and 404'd — see
+# docs/solutions/runtime-errors/hermes-agent-ingressroute-api-misroute.md.
+#
+# ROLLBACK (R9.D1/R9.D2): reverting the agent image to v2 requires
+# retargeting BOTH 9120 routes here — /api and the catch-all — back to
+# 9119; v2 has no Webapp listener, so either unreverted route 502s.
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
 metadata:
@@ -47,9 +64,24 @@ spec:
         - name: hermes-agent
           namespace: hermes-agent
           port: 8642
-    # ── Dashboard: internal API (sessions, auth, config, keys) ───────────
-    # Must come AFTER the more specific /api/v1 and /api/jobs routes.
-    # The dashboard SPA calls these endpoints using OIDC session cookies.
+    # ── API Server: OpenAI-compatible surface (KTD6) ─────────────────────
+    # NEW: /v1/* previously fell into the catch-all and 404'd — the API
+    # server has always owned these paths (misroute postmortem); this route
+    # closes the gap now that the catch-all targets the Webapp instead.
+    - match: Host(`hermes.taegost.com`) && PathPrefix(`/v1`)
+      kind: Rule
+      middlewares:
+        - name: default-whitelist
+          namespace: traefik
+      services:
+        - name: hermes-agent
+          namespace: hermes-agent
+          port: 8642
+    # ── Webapp: same-origin API surface (U4.D1) ──────────────────────────
+    # The Webapp SPA calls /api/* same-origin, answered by its own 9120
+    # listener. Must come AFTER the /api/v1 and /api/jobs carve-outs above.
+    # Was 9119 (dashboard) before the cutover; the dashboard serves its own
+    # /api same-origin on its own host now.
     - match: Host(`hermes.taegost.com`) && PathPrefix(`/api`)
       kind: Rule
       middlewares:
@@ -58,7 +90,7 @@ spec:
       services:
         - name: hermes-agent
           namespace: hermes-agent
-          port: 9119
+          port: 9120
     # ── Webhook adapter (public) ─────────────────────────────────────────
     - match: Host(`hermes.taegost.com`) && PathPrefix(`/webhooks`)
       kind: Rule
@@ -69,7 +101,10 @@ spec:
         - name: hermes-agent
           namespace: hermes-agent
           port: 8644
-    # ── Dashboard: SPA and everything else ───────────────────────────────
+    # ── Webapp: SPA and everything else ──────────────────────────────────
+    # The Webapp's sign-in gate is the self_hosted OIDC provider from the
+    # HERMES_DASHBOARD_OIDC_* env block. Was 9119 (dashboard SPA) before
+    # the cutover.
     - match: Host(`hermes.taegost.com`)
       kind: Rule
       middlewares:
@@ -78,6 +113,6 @@ spec:
       services:
         - name: hermes-agent
           namespace: hermes-agent
-          port: 9119
+          port: 9120
   tls:
     secretName: hermes-taegost-com-tls

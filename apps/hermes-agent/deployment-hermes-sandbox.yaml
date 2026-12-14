@@ -37,9 +37,22 @@ spec:
       containers:
         - name: sandbox
           image: taegost/hermes-sandbox:v1
-          # Always pull on restart — the v1 tag is mutable (updated in-place
-          # when the derived image is rebuilt). Without this, kubelet caches the
-          # image and never picks up newer builds with the same tag.
+          # The v1 tag is MUTABLE — weekly CI rebuilds move it in-place, so
+          # the sandbox toolchain auto-rolls without any manifest change.
+          # It moved to the v1.2.0 build (Python 3.14.11 / Node 26.15.0 /
+          # Debian 13) on 2026-12-13. imagePullPolicy: Always is what picks
+          # up the moved tag on restart — without it, kubelet caches the
+          # image and never rolls. ArgoCD sees no diff for a tag move, so
+          # the roll requires an explicit `kubectl rollout restart` (KTD5).
+          #
+          # Rollback: exact-build rollback requires pinning v1.1.1 —
+          # reverting to v1 is now a no-op (it points at v1.2.0).
+          #
+          # The v1.2.0 image ships NO sshd_config — the subPath-mounted
+          # ConfigMap (hermes-sandbox-sshd-config: Port 2222,
+          # PermitRootLogin no, AllowUsers hermes) is the runtime source of
+          # truth, so probes, Service, and the agent's ssh config stay
+          # untouched across the roll.
           imagePullPolicy: Always
           ports:
             - name: ssh

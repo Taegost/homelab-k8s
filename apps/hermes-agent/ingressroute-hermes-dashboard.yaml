@@ -1,0 +1,51 @@
+# IngressRoute — hermes-dashboard.taegost.com (internal-only host)
+#
+# Rehomed home of the DEPRECATED Hermes dashboard (port 9119) after the
+# v1.0.2 Webapp cutover took over hermes.taegost.com — see
+# ingressroute-hermes-agent.yaml in this directory. Kept through the
+# validation window as the fallback surface (KTD1.D2).
+#
+# Lives in the `traefik` namespace because it references the wildcard TLS
+# secret, which cannot be shared across namespaces (the bazarr pattern —
+# apps/arr-stack/bazarr/ingressroute-bazarr.yaml).
+#
+# THIS HOST IS INTERNAL-ONLY BY DESIGN — do not "fix" any of this:
+#
+# - NO aws-ddns entry (KTD1.D4). aws-ddns exists solely to maintain public
+#   Route53 records for public-facing hostnames; an internal-only host
+#   never gets a DOMAIN entry and never needs one. pfSense wildcard DNS
+#   already resolves *.taegost.com internally to the cluster
+#   (192.168.5.202). Adding a Route53 record "for completeness" is wrong.
+#
+# - NO Certificate resource. The route uses the existing wildcard cert
+#   wildcard-taegost-com-tls, which lives in the traefik namespace — same
+#   namespace rule that forces this route to live here. Creating a per-app
+#   cert for this host is unnecessary.
+#
+# - The cross-namespace service reference (hermes-agent in the
+#   hermes-agent namespace) is already enabled via allowCrossNamespace in
+#   apps/traefik/values.yaml.
+#
+# Single catch-all route: the dashboard SPA serves its own /api/* calls
+# same-origin on 9119, so no path-specific routes are needed here — unlike
+# the public host, nothing else shares this hostname.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: hermes-dashboard
+  namespace: traefik
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`hermes-dashboard.taegost.com`)
+      kind: Rule
+      middlewares:
+        - name: default-whitelist
+          namespace: traefik
+      services:
+        - name: hermes-agent
+          namespace: hermes-agent
+          port: 9119
+  tls:
+    secretName: wildcard-taegost-com-tls
