@@ -188,7 +188,9 @@ spec:
             # dashboard) to the hermes user (uid 10000) themselves. The
             # capability set below is the empirically verified minimum for
             # that root bootstrap on v2.0.0 (cap-drop ALL + these adds +
-            # no-new-privileges boots and runs all services).
+            # no-new-privileges boots and runs all services). v3.0.0 (Hermes
+            # v1.0.2) keeps the same root+s6 bootstrap — set carried forward
+            # unchanged in the 2026-12-13 rollover.
             runAsUser: 0
             runAsGroup: 0
             runAsNonRoot: false

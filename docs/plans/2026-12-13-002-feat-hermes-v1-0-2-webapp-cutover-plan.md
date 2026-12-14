@@ -2,6 +2,7 @@
 title: "feat: Hermes v1.0.2 webapp cutover, dashboard rehome, sandbox v1.2.0"
 type: feat
 date: 2026-12-13
+status: completed
 origin: docs/plans/2026-12-13-001-feat-hermes-v1-0-2-webapp-sandbox-v1-2-0-brief.md
 ---
 
