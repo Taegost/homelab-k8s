@@ -118,6 +118,11 @@ The MCP tool names the supported client (crw-mcp) exposes against fastCRW — `c
 ### crw-mcp modes
 The two ways the MCP client connects to fastCRW: proxy mode (points at the deployed service, authenticates with an API key) and embedded mode (in-process, no service URL). Each mode reads its own environment variable names — variables for one mode are silently ignored by the other, so a mode mismatch leaves config dead with no error.
 
+## Hermes Agent
+
+### Hermes Webapp
+The browser UI for Hermes (Desktop-in-a-browser), served by the gateway on port 9120 and configured via `/opt/data/config.yaml` (`webapp.*` keys — read only at gateway start, not hot-reloaded). Replaces the deprecated dashboard (port 9119, env-driven SPA) as the primary web surface. Behind a non-loopback `webapp.host` the sign-in gate fails closed unless a provider is registered — the existing `HERMES_DASHBOARD_OIDC_*` env block registers the `self_hosted` provider (shared with the dashboard; no password provider needed). The Webapp builds its OIDC callback from `webapp.public_url` (it ignores `HERMES_DASHBOARD_PUBLIC_URL`) and trusts `X-Forwarded-*` headers only from sources in `dashboard.trusted_proxies`.
+
 ## Notifications
 
 ### Notification Hub (ntfy)

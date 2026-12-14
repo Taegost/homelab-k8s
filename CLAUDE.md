@@ -95,7 +95,7 @@ Before implementing any change, read the relevant documentation first:
 - **DNS or networking issues** → `docs/troubleshooting.md`
 - **Storage utilisation or trim jobs** → `docs/storage.md`
 - **External service routing** → `apps/traefik/external/README.md`
-- **New hostname on the websecure entrypoint (public or internal)** → add it to the zone's aws-ddns `DOMAIN` list — see "Public DNS (aws-ddns)" under Certificates
+- **New public-facing hostname on the websecure entrypoint** → add it to the zone's aws-ddns `DOMAIN` list (internal-only hostnames never get one) — see "Public DNS (aws-ddns)" under Certificates
 - **n8n HA migration (S3, queue mode, custom nodes)** → `docs/n8n-ha-migration.md`
 - **ArgoCD HA migration** → `docs/argocd-ha-migration.md`
 
@@ -505,16 +505,20 @@ full workflow including creating, updating, rotating, and backing up secrets.
 
 ### Public DNS (aws-ddns)
 
-DNS records are **not** automatic. Every hostname served on the websecure
-entrypoint — public or internal — must be listed in its zone's aws-ddns
-`DOMAIN` env (`apps/aws-ddns/deployment-aws-ddns-<zone>.yaml`); the Route53
-updaters only maintain listed records. Certificates and IngressRoutes assume
-the hostname already resolves — without the entry the app is unreachable
-externally, and the failure surfaces as cert/ingress troubleshooting when the
-actual missing piece is DNS. When a plan adds a public hostname, enumerate the
-full exposure chain (DNS record → Certificate → IngressRoute) in the plan; the
-internal-vs-public distinction is an access-control question (whitelist
-middleware, per-app certs), not a DNS question — both kinds need the record.
+DNS records are **not** automatic. Every **public-facing** hostname served on
+the websecure entrypoint must be listed in its zone's aws-ddns `DOMAIN` env
+(`apps/aws-ddns/deployment-aws-ddns-<zone>.yaml`); the Route53 updaters only
+maintain listed records. aws-ddns exists solely to maintain public DNS for
+public-facing hostnames — **internal-only hostnames never get an entry and
+never need one** (the pfSense wildcard already resolves any name under the
+internal zones, e.g. `*.taegost.com`, to the cluster;
+`hermes-dashboard.taegost.com` has no aws-ddns entry by design, not by
+omission). Certificates and IngressRoutes
+assume the hostname already resolves — without the entry the app is
+unreachable externally, and the failure surfaces as cert/ingress
+troubleshooting when the actual missing piece is DNS. When a plan adds a
+public-facing hostname, enumerate the full exposure chain (DNS record →
+Certificate → IngressRoute) in the plan.
 
 ---
 
