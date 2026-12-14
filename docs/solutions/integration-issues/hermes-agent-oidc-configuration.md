@@ -40,14 +40,33 @@ Multiple OIDC configuration issues when deploying Hermes Agent with Authentik as
 
 ## Solution
 
+> **2026-12-13 update (Webapp cutover):** The Authentik Hermes provider now
+> carries **two redirect URIs** — the original one plus a second for the
+> rehomed dashboard (see "Correct Redirect URI" below). The incident narrative
+> is preserved from the original 2026-06-23 incident; the frontmatter date is
+> the incident date.
+
 ### 1. Correct Redirect URI
 
-The Hermes dashboard callback path is `/auth/callback`, not `/oauth/oidc/callback`:
+The Hermes callback path is `/auth/callback`, not `/oauth/oidc/callback`.
 
-**Authentik Provider Configuration:**
-- **Redirect URIs:** `https://hermes.taegost.com/auth/callback`
+**Authentik Provider Configuration (current — two redirect URIs):**
+- **Redirect URIs:** both of:
+  - `https://hermes.taegost.com/auth/callback` — **Webapp** callback
+    (`webapp.public_url` + `/auth/callback`). Byte-identical to the original
+    pre-cutover URI, which is why the Webapp needed no Authentik change.
+  - `https://hermes-dashboard.taegost.com/auth/callback` — **dashboard**
+    callback (follows `HERMES_DASHBOARD_PUBLIC_URL`, which moved to the
+    rehomed internal-only dashboard host in the 2026-12-13 Webapp cutover;
+    registered before the merge so the dashboard fallback could log in
+    immediately).
 
-**Source:** Official Hermes docs at https://hermes-agent.nousresearch.com/docs/user-guide/features/web-dashboard
+(At the time of the original incident the provider listed only
+`https://hermes.taegost.com/auth/callback`, then serving the dashboard.)
+
+**Source:** Official Hermes docs —
+https://hermes-agent.nousresearch.com/docs/user-guide/features/web-dashboard and
+https://hermes-agent.nousresearch.com/docs/user-guide/features/webapp-auth
 
 ### 2. Set Client Type to Public
 
@@ -64,7 +83,9 @@ The Hermes Desktop app has a known upstream bug where WebSocket connections to r
 **Issue:** https://github.com/NousResearch/hermes-agent/issues/38412
 **PR:** https://github.com/NousResearch/hermes-agent/pull/40408
 
-**Workaround:** Use the web dashboard at `https://hermes.taegost.com` until the upstream fix is merged.
+**Workaround:** Use the web UI at `https://hermes.taegost.com` — the Webapp
+since the 2026-12-13 cutover (before it, the dashboard served that same host)
+— until the upstream fix is merged.
 
 ### 4. Add `offline_access` Scope for Refresh Tokens
 
@@ -89,7 +110,7 @@ before the access token expires. No user interaction needed.
 
 ## Why This Works
 
-1. **Redirect URI:** The OIDC spec requires exact match between registered and requested redirect URIs. Hermes hardcodes `/auth/callback` as the path.
+1. **Redirect URI:** The OIDC spec requires exact match between registered and requested redirect URIs. Hermes builds its callback as `<public URL>/auth/callback` on both surfaces — the Webapp from `webapp.public_url`, the dashboard from `HERMES_DASHBOARD_PUBLIC_URL` — so each host needs its own registered URI.
 
 2. **Public Client:** PKCE is designed for public clients that cannot securely store secrets. The authorization code exchange uses the code_verifier instead of a client_secret. Authentik's "Confidential" mode rejects requests without a secret.
 
@@ -102,6 +123,7 @@ before the access token expires. No user interaction needed.
 - Always check the application's official documentation for the correct callback path
 - For OIDC providers, understand whether the application uses PKCE (public) or client_secret (confidential)
 - When deploying new OIDC integrations, test the full flow before committing configuration
+- When a surface's public URL moves (host rehome), register the new callback URI in the IDP **before** the move so sign-in works the moment the roll lands — and retire the URI only when the surface itself is retired (the dashboard-retirement follow-up removes the second URI alongside the 9119 plumbing)
 
 ## Related Issues
 

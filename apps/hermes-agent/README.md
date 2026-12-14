@@ -1,13 +1,13 @@
 # Hermes Agent
 
-Self-improving AI agent by Nous Research with a built-in web dashboard, OpenAI-compatible API server, messaging gateway, and inbound webhook adapter. Runs with an SSH sandbox backend for isolated code execution.
+Self-improving AI agent by Nous Research with the Webapp (Desktop-in-a-browser UI), a deprecated web dashboard, OpenAI-compatible API server, messaging gateway, and inbound webhook adapter. Runs with an SSH sandbox backend for isolated code execution.
 
 ## Architecture
 
-- **Hermes Agent** — main pod running the gateway process (dashboard + API + webhook)
+- **Hermes Agent** — main pod running the gateway process (four HTTP servers in one container: Webapp + dashboard + API server + webhook adapter)
 - **Hermes Sandbox** — separate pod running sshd for isolated code execution
 - **Honcho** — persistent memory backend (`HONCHO_API_KEY` JWT required; see `apps/honcho/README.md`)
-- **Authentik** — OIDC authentication for the dashboard
+- **Authentik** — OIDC authentication for the Webapp and the (deprecated) dashboard
 - **LiteLLM** — model inference backend at `litellm.diceninjagaming.com`
 - **NetworkPolicy** — enforces sandbox isolation (no cluster or local network access)
 
@@ -19,7 +19,9 @@ built on the official Nous Research image. As of Hermes v0.22.x (image tag
 container starts as **root with an s6-overlay v3 supervisor as PID 1**, the
 shipped venv at `/opt/hermes/.venv` is sealed (manual mutations are reverted
 by `hermes pm repair`), and third-party tools are no longer baked in — they
-install at runtime as plugins into the persistent data volume.
+install at runtime as plugins into the persistent data volume. The Deployment
+currently pins `taegost/hermes-agent:v3.0.0` (Hermes v1.0.2); the root + s6
+runtime model below is unchanged in v3.
 
 **Custom image repo:** [github.com/Taegost/hermes-agent](https://github.com/Taegost/hermes-agent)
 
@@ -51,17 +53,41 @@ kubectl exec -n hermes-agent deployment/hermes-agent -- hermes plugins install h
 Requires `HONCHO_API_KEY` (already in the manifest). Run this after the
 first v2 deploy.
 
-**Image pull policy:** The deployment sets `imagePullPolicy: Always` because the
-`v2` tag is mutable — it's updated in-place when the derived image is rebuilt.
-On every pod start, the kubelet checks the registry: if the tag points to a new
-digest (new build), it pulls the update; if unchanged, it uses the local cache.
-Temporary registry outages don't block startup — containerd falls back to the
-cached image.
+**Image pull policy (split tag model):** the two Deployments intentionally
+differ.
 
-**Rollback:** The Docker repo also tags each build with an immutable version
-(e.g., `v2.0.0`). If a broken build is pushed to `v2`, switch the
-Deployment's `image` field to the last-known-good version tag and revert to
-`v2` once the fix is pushed.
+- **Agent:** `taegost/hermes-agent:v3.0.0` is an immutable full-semver tag, so
+  the Deployment sets `imagePullPolicy: IfNotPresent` — `Always` on an
+  immutable tag would re-pull the same digest pointlessly. Agent upgrades are
+  manifest bumps visible in git, not silent weekly auto-rolls.
+- **Sandbox:** `taegost/hermes-sandbox:v1` is a mutable tag that weekly CI
+  rebuilds move in-place, so its Deployment keeps `imagePullPolicy: Always` and
+  pulls the current build on every (re)start. ArgoCD sees no diff when the tag
+  moves and won't restart the pod — a sandbox roll requires an explicit
+  `kubectl rollout restart deployment/hermes-agent-sandbox -n hermes-agent`.
+
+Temporary registry outages don't block startup in either case — containerd
+falls back to the cached image.
+
+**Rollback:**
+
+- **Agent:** swap the Deployment's image tag back to `v2` (verified unmoved —
+  still the v2.1.0 build) **and revert BOTH public-host routes that target
+  9120** — the catch-all **and** `/api` in `ingressroute-hermes-agent.yaml` —
+  back to 9119. A `v2` image serves no Webapp listener, so either unreverted
+  route 502s: the catch-all breaks the main surface, and `/api` breaks the
+  rolled-back dashboard SPA's same-origin calls. If the v1.0.2 first-boot
+  migration mutated `config.yaml`/`.env`, also restore the pre-upgrade
+  snapshots (see "Upgrade notes (v2 → v3)" below). The dashboard fallback on
+  `hermes-dashboard.taegost.com` stays usable throughout — its route and
+  redirect URI are independent of this revert.
+- **Sandbox:** exact-build rollback means pinning `v1.1.1` in the Deployment
+  (reverting to `v1` is a no-op — it already points at the v1.2.0 build). No
+  route reverts needed.
+- **Webapp disable only** (agent image stays v3): `hermes config set
+  webapp.enabled false` + gateway restart. This is still an agent-level
+  rollback — a config-disabled Webapp refuses its own listener, so the same
+  both-routes revert to 9119 applies.
 
 **Upgrade notes (v1 → v2):**
 
@@ -81,6 +107,28 @@ Deployment's `image` field to the last-known-good version tag and revert to
   (Traefik's pod IP or a bounded pod-CIDR) in `config.yaml` under
   `dashboard:` — v0.22.x validates `X-Forwarded-*` headers against that list
   and does not trust another container's address by default.
+
+**Upgrade notes (v2 → v3):** Hermes v0.23.4 → v1.0.2, image `v2` → `v3.0.0`
+(2026-12-13 Webapp cutover).
+
+- **Image pin semantics change:** `v3.0.0` is an immutable full-semver tag
+  with `imagePullPolicy: IfNotPresent` — future agent upgrades are manifest
+  bumps, not weekly auto-rolls (the sandbox keeps the mutable-`v1` model; see
+  "Image pull policy" above).
+- **First-boot config migration mutates the PVC:** v1.0.2 migrates
+  `config.yaml` (and `.env`) on first boot, writing timestamped backups next
+  to them. A pre-swap snapshot (`config.yaml.pre-v1.0.2`, `.env.pre-v1.0.2`)
+  is kept on the PVC — rollback restores those copies.
+  `HERMES_SKIP_CONFIG_MIGRATION=1` defers the migration if ever needed.
+- **`dashboard.sessions` defaults to `gateway`** in v1.0.2 — `legacy` is the
+  soft rollback lever if the new session store misbehaves.
+- **Default catalog plugins auto-enable on first boot** — the plugin list was
+  snapshotted before the upgrade (`plugins-pre-v1.0.2.txt` on the PVC); diff
+  `hermes plugins list` against it and explicitly keep or disable each new
+  default (Hermes Mobile is one — it idles until paired with a device).
+- **Webapp enablement is config, not env:** the Webapp listener is driven by
+  `webapp.*` keys in `/opt/data/config.yaml` (set via `hermes config set`,
+  read only at gateway start — see Configuration Reference).
 
 ## Deployment Phases
 
@@ -213,7 +261,12 @@ All four artifacts (both keypairs, known_hosts content, and the SSH config) must
    - **Client ID:** (auto-generated — copy to the `oidc-client-id` field in your SealedSecret)
    - **Client Secret:** (auto-generated — not used by Hermes, but Authentik may still show it)
    - **Signing Key:** Select default
-   - **Redirect URIs:** `https://hermes.taegost.com/auth/callback`
+   - **Redirect URIs:** both of:
+     - `https://hermes.taegost.com/auth/callback` — Webapp callback
+       (`webapp.public_url` + `/auth/callback`)
+     - `https://hermes-dashboard.taegost.com/auth/callback` — dashboard
+       callback (follows `HERMES_DASHBOARD_PUBLIC_URL`; added in the
+       2026-12-13 Webapp cutover so the rehomed dashboard can log in)
    - **Scopes:** Include `openid`, `profile`, `email`, `offline_access`
      (Authentik 2024.2+ requires `offline_access` to issue refresh tokens —
      without it, the dashboard session expires after 15 minutes)
@@ -252,7 +305,9 @@ All four artifacts (both keypairs, known_hosts content, and the SSH config) must
 4. **Test the application:**
    - Navigate to `https://hermes.taegost.com`
    - You should be redirected to Authentik for login
-   - After login, you should see the Hermes dashboard
+   - After login, you should see the Hermes **Webapp** (Desktop-in-a-browser)
+     — the deprecated dashboard no longer lives on this host; it is served at
+     `https://hermes-dashboard.taegost.com` (internal-only)
 
 ### Phase 5: Post-Deployment Configuration
 
@@ -264,17 +319,7 @@ All four artifacts (both keypairs, known_hosts content, and the SSH config) must
    # Select OpenAI-compatible → set base URL to https://litellm.diceninjagaming.com/v1 → enter API key
    ```
 
-2. **API Server Integration (Open WebUI):**
-
-   The API server is available at `https://hermes.taegost.com/api/v1`.
-
-   In Open WebUI admin, add a new connection:
-   - **URL:** `https://hermes.taegost.com/api/v1`
-   - **API Key:** the value from the `hermes-agent` SealedSecret's `api-server-key`
-
-   Note: `API_SERVER_MODEL_NAME` can be set to customize the model name shown in Open WebUI.
-
-3. **Multi-profile Management:**
+2. **Multi-profile Management:**
 
    Profiles are managed inside the container by s6 supervisor:
 
@@ -284,7 +329,7 @@ All four artifacts (both keypairs, known_hosts content, and the SSH config) must
 
    Each profile gets its own config, sessions, and gateway state under `/opt/data/profiles/<name>/`.
 
-4. **Webhook Configuration:**
+3. **Webhook Configuration:**
 
    Webhooks are configured via `hermes webhook setup` or `config.yaml` under `platforms.webhook`.
 
@@ -316,8 +361,8 @@ This prevents the sandbox from reaching cluster-internal services or the local n
 | `HERMES_DASHBOARD` | Enable dashboard | `1` |
 | `HERMES_DASHBOARD_HOST` | Dashboard listen address | `0.0.0.0` |
 | `HERMES_DASHBOARD_PORT` | Dashboard port | `9119` |
-| `HERMES_DASHBOARD_PUBLIC_URL` | Public URL for OIDC callback | `https://hermes.taegost.com` |
-| `HERMES_DASHBOARD_OIDC_ISSUER` | Authentik OIDC issuer URL | `https://authentik.diceninjagaming.com/application/o/hermes/` |
+| `HERMES_DASHBOARD_PUBLIC_URL` | Public URL for the dashboard's OIDC callback (rehomed internal-only dashboard host) | `https://hermes-dashboard.taegost.com` |
+| `HERMES_DASHBOARD_OIDC_ISSUER` | Authentik OIDC issuer URL | `https://authentik.diceninjagaming.com/application/o/hermes-agent/` |
 | `HERMES_DASHBOARD_OIDC_CLIENT_ID` | OIDC client ID | from sealed secret |
 | `HERMES_DASHBOARD_OIDC_SCOPES` | OIDC scopes (must include `offline_access` for refresh tokens) | `openid profile email offline_access` |
 | `API_SERVER_ENABLED` | Enable API server | `true` |
@@ -331,32 +376,99 @@ This prevents the sandbox from reaching cluster-internal services or the local n
 | `OPENAI_API_KEY` | LiteLLM API key | from sealed secret |
 | `HONCHO_API_KEY` | Honcho memory backend JWT | from sealed secret |
 
+### config.yaml keys (`hermes config set`)
+
+The Webapp listener and proxy trust live in `/opt/data/config.yaml` — not env
+vars. Set them with `hermes config set` and restart the gateway afterwards:
+Hermes reads this file **only at gateway start** (changes are not hot-reloaded).
+
+| Config key | Description | Value |
+|-----------|-------------|-------|
+| `webapp.enabled` | Enable the Webapp listener (port 9120) | `true` |
+| `webapp.host` | Webapp listen address | `0.0.0.0` |
+| `webapp.port` | Webapp listen port | `9120` |
+| `webapp.public_url` | Public URL — the Webapp's OIDC callback is `<public_url>/auth/callback` and must match a registered Authentik redirect URI | `https://hermes.taegost.com` |
+| `dashboard.trusted_proxies` | Proxies trusted for `X-Forwarded-*`; required behind Traefik or `Secure` cookies are silently dropped | `["10.42.0.0/16"]` |
+| `dashboard.sessions` | Session store mode (`gateway` default in v1.0.2; `legacy` is the soft rollback lever) | `gateway` (default) |
+
+`dashboard.trusted_proxies` is the whole cluster pod CIDR rather than exact
+Traefik pod IPs on purpose: Traefik pod IPs are ephemeral, and pinning them
+would silently drop `Secure` cookies on any Traefik reschedule. The breadth is
+safe because the NetworkPolicy already namespace-gates ingress on
+9119/8642/8644/9120 to `traefik`-namespace pods only — `trusted_proxies` is a
+second layer behind that gate. Hermes rejects `*` and `0.0.0.0/0`; the bounded
+cluster CIDR is the largest acceptable value.
+
 ## Ports
+
+All four agent ports are exposed by the `hermes-agent` Service (port =
+targetPort) and admitted through the NetworkPolicy only from `traefik`-namespace
+pods:
 
 | Port | Purpose | Middleware |
 |------|---------|------------|
-| 9119 | Dashboard (SPA + internal API) | `default-whitelist` (internal only) |
-| 8642 | API server (OpenAI-compatible + Jobs) | `default-whitelist` (internal only) |
+| 9120 | Webapp (Desktop-in-a-browser UI + its same-origin `/api` backend) | `default-whitelist` (internal only) |
+| 9119 | Dashboard (SPA + internal API) — DEPRECATED; serves no route on `hermes.taegost.com`, rehomed to `hermes-dashboard.taegost.com` | `default-whitelist` (internal only) |
+| 8642 | API server (OpenAI-compatible `/v1/*` and `/api/v1/*` + Jobs `/api/jobs/*`) | `default-whitelist` (internal only) |
 | 8644 | Webhook adapter | `default-headers` (public) |
+
+The sandbox is separate: the `hermes-sandbox` Service exposes port **22**,
+mapped to containerPort **2222** where sshd listens per the mounted
+`hermes-sandbox-sshd-config` ConfigMap.
 
 ## IngressRoute Routing
 
-Hermes runs two separate HTTP servers in the same container. The IngressRoute
-splits traffic by path prefix:
+Hermes runs four separate HTTP servers in the same container, fronted by
+Traefik across two hostnames. The public-host IngressRoute lives in the
+`hermes-agent` namespace (per-app cert `hermes-taegost-com-tls`); the
+dashboard route lives in the `traefik` namespace because the wildcard cert
+`wildcard-taegost-com-tls` lives there — TLS secrets cannot cross namespaces.
 
-| Path prefix | Target port | Auth method | Purpose |
-|-------------|-------------|-------------|---------|
-| `/api/v1/*` | 8642 | `API_SERVER_KEY` Bearer token | OpenAI-compatible endpoints (chat, models, capabilities, runs) |
-| `/api/jobs/*` | 8642 | `API_SERVER_KEY` Bearer token | Jobs API (scheduled/background work) |
-| `/api/*` (everything else) | 9119 | OIDC session cookies | Dashboard internal API (sessions, auth/ws-ticket, config, keys) |
-| `/webhooks/*` | 8644 | HMAC verification | Inbound webhooks (public) |
-| `/*` (catch-all) | 9119 | OIDC session cookies | Dashboard SPA |
+| Host | Path rule | Target port | Middleware | Auth method | Purpose |
+|------|-----------|-------------|------------|-------------|---------|
+| `hermes.taegost.com` | `/api/v1` | 8642 API server | `default-whitelist` | `API_SERVER_KEY` Bearer token | OpenAI-compatible endpoints (chat, models, capabilities, runs) |
+| `hermes.taegost.com` | `/api/jobs` | 8642 API server | `default-whitelist` | `API_SERVER_KEY` Bearer token | Jobs API (scheduled/background work) |
+| `hermes.taegost.com` | `/v1` | 8642 API server | `default-whitelist` | `API_SERVER_KEY` Bearer token | OpenAI-compatible surface — closes the old gap where `/v1/*` fell into the catch-all and 404'd |
+| `hermes.taegost.com` | `/api` | 9120 Webapp backend | `default-whitelist` | Webapp session | Webapp SPA same-origin calls (`/api/status`, `/api/auth/me`, `/api/ws`) |
+| `hermes.taegost.com` | `/webhooks` | 8644 webhook adapter | `default-headers` | HMAC verification | Inbound webhooks — the only publicly reachable route |
+| `hermes.taegost.com` | catch-all | 9120 Webapp | `default-whitelist` | Webapp sign-in gate (self-hosted OIDC) | Webapp SPA (Desktop-in-a-browser) |
+| `hermes-dashboard.taegost.com` | catch-all (single route) | 9119 dashboard | `default-whitelist` | OIDC session cookies | Deprecated dashboard SPA + its own same-origin `/api` |
 
-Route order matters — Traefik evaluates in declaration order, so `/api/v1`
-and `/api/jobs` are matched before the broader `/api` prefix. Without this
-split, dashboard API calls (sessions, auth, config, keys) get routed to the
-API server on 8642, which rejects them with 401/403 because the browser sends
-OIDC cookies instead of an `API_SERVER_KEY` Bearer token.
+Route order still matters — Traefik evaluates in declaration order, so the
+specific prefixes (`/api/v1`, `/api/jobs`, `/v1`) must precede the broader
+`/api` route, and every specific route must precede the catch-all. Without
+the carve-outs, `/api/v1` and `/api/jobs` would land on the Webapp backend
+(9120), which does not answer them; and the same failure class in reverse put
+dashboard API calls on the API server (8642), which rejected OIDC cookies with
+401/403 — see
+`docs/solutions/runtime-errors/hermes-agent-ingressroute-api-misroute.md`.
+
+Two deliberate choices on the dashboard host — do not "fix" either:
+
+- **No aws-ddns entry and no Certificate.** `hermes-dashboard.taegost.com` is
+  internal-only. aws-ddns exists solely to maintain public Route53 records for
+  public-facing hostnames, so an internal-only host never gets a `DOMAIN`
+  entry — that is the rule working as intended, not a deviation. pfSense
+  wildcard DNS already resolves any `*.taegost.com` name internally to the
+  cluster, and the route rides the existing `wildcard-taegost-com-tls` cert.
+- **Single catch-all, no path-specific routes.** The dashboard SPA serves its
+  own `/api/*` calls same-origin on 9119; nothing else shares that hostname.
+
+Access posture is unchanged by the Webapp cutover: only `/webhooks` is
+publicly reachable (`default-headers`, HMAC); every other route on both hosts
+— the Webapp included — sits behind `default-whitelist` (internal subnets
+only). "Public host" here means public DNS and a public cert, not public
+access.
+
+## Hermes Desktop (remote gateway)
+
+Desktop's remote-machine URL stays `https://hermes.taegost.com` — no
+reconfiguration was needed across the v1.0.2 cutover. Upstream's
+remote-backend contract: Desktop's remote connection attaches to the gateway's
+**Webapp listener (port 9120)**, and post-cutover the public host's catch-all
+and `/api` routes serve exactly that backend. The legacy `hermes serve` path
+(9119) is deprecated. `hermes-dashboard.taegost.com` serves only the
+deprecated dashboard surface — do not point Desktop at it.
 
 ## Troubleshooting
 
@@ -398,7 +510,10 @@ full diagnosis walkthrough.
 ### Dashboard shows 401
 
 1. Verify the OIDC client ID in the SealedSecret matches Authentik
-2. Check the Authentik provider redirect URI: `https://hermes.taegost.com/auth/callback`
+2. Check the Authentik provider redirect URIs — both must be registered:
+   `https://hermes.taegost.com/auth/callback` (Webapp callback from
+   `webapp.public_url`) and `https://hermes-dashboard.taegost.com/auth/callback`
+   (dashboard callback from `HERMES_DASHBOARD_PUBLIC_URL`)
 3. Verify the Authentik provider has the correct scopes: `openid`, `profile`, `email`, `offline_access`
 
 ### Dashboard returns 503 or won't come up
@@ -408,13 +523,16 @@ non-loopback host without one is refused at startup), and it reports 503 on
 its `/health` while its provider is unhealthy — e.g. Authentik unreachable
 during OIDC discovery. This deployment registers the self-hosted OIDC
 provider via `HERMES_DASHBOARD_OIDC_ISSUER` + `HERMES_DASHBOARD_OIDC_CLIENT_ID`;
-verify the secret resolves and Authentik is up. Liveness/readiness probes
-target 8642 (gateway API server), so an Authentik outage degrades the
-dashboard without restarting the gateway. If OIDC login itself loops or
-secure cookies are rejected behind Traefik, see the `trusted_proxies` note
-in "Derived Docker Image → Upgrade notes".
+the same env block registers the Webapp's sign-in provider too — verify the
+secret resolves and Authentik is up. The Webapp listener fails closed the
+same way: a non-loopback `webapp.host` without a registered provider refuses
+to start (log: `Webapp unavailable: …`), while the gateway and native clients
+keep running. Liveness/readiness probes target 8642 (gateway API server), so
+an Authentik outage degrades the dashboard without restarting the gateway. If
+OIDC login itself loops or secure cookies are rejected behind Traefik, see
+`dashboard.trusted_proxies` in the Configuration Reference.
 
-### Dashboard tabs don't load / "Invalid API key" errors in logs
+### Webapp/Dashboard tabs don't load / "Invalid API key" errors in logs
 
 **Symptoms:**
 - Chat tab shows 403 on `/api/auth/ws-ticket` and 401 "Invalid API key"
@@ -422,24 +540,35 @@ in "Derived Docker Image → Upgrade notes".
 - Gateway logs show repeated `WARNING gateway.platforms.api_server: API server rejected invalid API key`
 - All dashboard logs show "Error: 404: Not Found"
 
-**Root cause:** The IngressRoute is routing dashboard API calls (`/api/sessions`,
-`/api/auth/ws-ticket`, `/api/config`, `/api/keys`) to port 8642 (the API server)
-instead of port 9119 (the dashboard). The API server rejects these requests because
-the browser sends OIDC session cookies, not an `API_SERVER_KEY` Bearer token.
+**Root cause:** Same-origin `/api/*` calls are reaching the wrong backend.
+On the public host the API server (8642) owns only `/api/v1`, `/api/jobs`,
+and `/v1`; everything else under `/api` belongs to the **Webapp backend on
+9120**. The dashboard SPA's `/api/*` calls live on
+`hermes-dashboard.taegost.com`, whose single catch-all targets 9119. If
+Traefik sends browser calls (OIDC cookies / Webapp session) to 8642, the API
+server rejects them with 401/403 because they carry no `API_SERVER_KEY`
+Bearer token.
 
-**Fix:** Ensure the IngressRoute has separate routes for `/api/v1` and `/api/jobs`
-(port 8642) and the broader `/api` prefix (port 9119). See the "IngressRoute
-Routing" section above. The key is that Traefik evaluates routes in declaration
-order — more specific paths must come first.
+**Fix:** Ensure the public-host IngressRoute declares `/api/v1`, `/api/jobs`,
+and `/v1` (port 8642) **before** the broader `/api` prefix (port 9120) and
+the catch-all (port 9120), and that the dashboard host's single catch-all
+targets 9119. See the "IngressRoute Routing" section above. The key is that
+Traefik evaluates routes in declaration order — more specific paths must come
+first.
 
 **How to verify:**
 
 ```bash
-# Check current IngressRoute
+# Check current routing on both hosts
 kubectl get ingressroute -n hermes-agent hermes-agent -o yaml
+kubectl get ingressroute -n traefik hermes-dashboard -o yaml
 
-# Test dashboard API endpoint (should return JSON, not 401)
-curl -s https://hermes.taegost.com/api/sessions?limit=1
+# Dashboard API endpoint (dashboard host — should return JSON, not 401)
+curl -s https://hermes-dashboard.taegost.com/api/sessions?limit=1
+
+# Webapp same-origin API (public host — session-gated; expect the Webapp's
+# auth JSON, e.g. {"auth_required":true,...}, not a 401 from the API server)
+curl -s https://hermes.taegost.com/api/status
 
 # Check gateway logs for auth rejections (should be quiet after fix)
 kubectl logs -n hermes-agent deployment/hermes-agent --tail=50 | grep "rejected invalid API key"
@@ -452,15 +581,20 @@ kubectl logs -n hermes-agent deployment/hermes-agent --tail=50 | grep "rejected 
 - Desktop may misleadingly report "OpenRouter API key missing" (GitHub #39365)
 - Gateway logs show `API server rejected invalid API key` for Desktop's requests
 
-**Root cause:** Same as above — Desktop connects to the dashboard backend on
-port 9119 and uses `/api/sessions`, `/api/auth/ws-ticket`, and `/api/config`
-endpoints. If the IngressRoute routes these to port 8642 instead of 9119,
-Desktop's OIDC-authenticated requests are rejected by the API server's Bearer
-token check.
+**Root cause:** Same failure class as above. Desktop's remote connection
+attaches to the gateway's **Webapp backend (9120)** (upstream's
+remote-backend contract) and speaks `/api/sessions`, `/api/auth/ws-ticket`,
+and `/api/config` on the public host. If the IngressRoute sends those to
+port 8642 instead of 9120, Desktop's session-authenticated requests hit the
+API server's Bearer-token check and are rejected. (Before the v1.0.2 cutover
+the same misroute sent them to 8642 instead of the then-dashboard backend on
+9119.)
 
-**Fix:** Same as above — ensure the IngressRoute routing is correct. Once
-dashboard API calls reach port 9119, Desktop can authenticate via OIDC and
-function normally.
+**Fix:** Same as above — the public host's `/api` and catch-all routes must
+target 9120, with the `/api/v1` / `/api/jobs` / `/v1` carve-outs ahead of
+them. Desktop's remote-machine URL stays `https://hermes.taegost.com` — do
+not re-point it at `hermes-dashboard.taegost.com`, which serves only the
+deprecated dashboard surface (see "Hermes Desktop" above).
 
 ### Dashboard logs out after 15 minutes
 
@@ -528,25 +662,35 @@ cache in the running Hermes instance.
 ### SSH to sandbox fails
 
 **Symptoms:** Connection refused, connection timeout, or "Host key verification
-failed" when connecting to the Hermes sandbox via SSH.
+failed" when the agent connects to the sandbox over SSH.
 
 **Common causes:**
 
-1. **Port mismatch** — the Hermes sandbox SSH runs on port 2222, not the
-   standard port 22. This is a sandbox implementation detail, not a security
-   measure. Always specify `-p 2222`:
+1. **Wrong host or port** — SSH to the sandbox is pod-to-pod inside the
+   cluster: the agent connects to `hermes-sandbox.hermes-agent.svc.cluster.local`
+   (alias `hermes-sandbox`) on port **22** — the `hermes-sandbox` Service maps
+   22 to containerPort **2222**, where sshd listens per the mounted
+   `hermes-sandbox-sshd-config` ConfigMap. There is no SSH route to the
+   sandbox from outside the cluster at all — nothing listens on the public
+   host. The client config (`configmap-hermes-agent-ssh-config.yaml`) already
+   encodes host, port, user, and key:
    ```bash
-   ssh -p 2222 user@hermes.taegost.com
+   kubectl exec -it -n hermes-agent deployment/hermes-agent -- ssh hermes-sandbox echo "SSH OK"
    ```
 
-2. **Host key mismatch** — if you've reconnected the agent or rebuilt the
-   sandbox, the host key will have changed. Remove the stale entry:
+2. **Host key mismatch** — if the sandbox pod was rebuilt, its host key
+   changed. The known_hosts entry is keyed by the service hostname (default
+   port, so no `[host]:port` suffix). The agent's known_hosts is a read-only
+   ConfigMap mount, so `ssh-keygen -R` inside the pod can't rewrite it — the
+   durable fix is regenerating the entry in
+   `configmap-hermes-agent-known-hosts.yaml` and restarting the agent
+   Deployment (subPath ConfigMap mounts don't auto-update):
    ```bash
-   ssh-keygen -R [hermes.taegost.com]:2222
+   ssh-keygen -R hermes-sandbox.hermes-agent.svc.cluster.local
    ```
 
-3. **NetworkPolicy blocking SSH** — verify the NetworkPolicy allows ingress
-   on port 2222:
+3. **NetworkPolicy blocking SSH** — verify the sandbox NetworkPolicy allows
+   ingress on port 2222 (from the agent pod only):
    ```bash
    kubectl get networkpolicy -n hermes-agent
    kubectl describe networkpolicy -n hermes-agent
