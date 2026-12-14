@@ -70,11 +70,19 @@ spec:
               mountPath: /ssh-keys
       containers:
         - name: hermes-agent
-          image: taegost/hermes-agent:v2
-          # Always pull on restart — the v2 tag is mutable (updated in-place
-          # when the derived image is rebuilt). Without this, kubelet caches the
-          # image and never picks up newer builds with the same tag.
-          imagePullPolicy: Always
+          image: taegost/hermes-agent:v3.0.0
+          # Immutable version pin — v3.0.0 is a full-semver tag that never
+          # moves, so IfNotPresent suffices: Always on an immutable tag would
+          # re-pull the same digest pointlessly. This changes the upgrade
+          # model: future agent upgrades are manifest bumps visible in git,
+          # not silent weekly auto-rolls.
+          #
+          # ROLLBACK (R9.D1/R9.D2): swap the tag back to v2 (verified unmoved,
+          # still the v2.1.0 build) AND revert BOTH public-host routes that
+          # target 9120 — the catch-all AND /api in
+          # ingressroute-hermes-agent.yaml — back to 9119. A v2 image serves
+          # no Webapp listener, so either unreverted route 502s.
+          imagePullPolicy: IfNotPresent
           args: ["gateway", "run"]
           ports:
             - name: dashboard
@@ -83,6 +91,11 @@ spec:
               containerPort: 8642
             - name: webhook
               containerPort: 8644
+            # Webapp (v1.0.2) — Desktop-in-a-browser UI served by the
+            # gateway. Catch-all target on hermes.taegost.com; listener is
+            # enabled via webapp.enabled in /opt/data/config.yaml, not env.
+            - name: webapp
+              containerPort: 9120
           env:
             - name: TZ
               value: "America/New_York"
@@ -99,8 +112,17 @@ spec:
               value: "0.0.0.0"
             - name: HERMES_DASHBOARD_PORT
               value: "9119"
+            # Moved in the v1.0.2 Webapp cutover: the dashboard's OIDC
+            # callback follows this env, so it now points at the rehomed
+            # internal-only dashboard host (route lives in
+            # ingressroute-hermes-dashboard.yaml; Authentik carries a second
+            # redirect URI for the new host). The same HERMES_DASHBOARD_OIDC_*
+            # trio below registers the Webapp's self_hosted sign-in provider
+            # too — on v1.0.2 this env block serves both surfaces; the
+            # Webapp's own callback comes from webapp.public_url in
+            # /opt/data/config.yaml instead (KTD2).
             - name: HERMES_DASHBOARD_PUBLIC_URL
-              value: "https://hermes.taegost.com"
+              value: "https://hermes-dashboard.taegost.com"
             - name: HERMES_DASHBOARD_OIDC_ISSUER
               value: "https://authentik.diceninjagaming.com/application/o/hermes-agent/"
             - name: HERMES_DASHBOARD_OIDC_CLIENT_ID

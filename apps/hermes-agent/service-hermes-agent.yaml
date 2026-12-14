@@ -16,3 +16,6 @@ spec:
     - name: webhook
       port: 8644
       targetPort: 8644
+    - name: webapp
+      port: 9120
+      targetPort: 9120
