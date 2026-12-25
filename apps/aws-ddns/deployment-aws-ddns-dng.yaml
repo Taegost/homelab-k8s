@@ -37,10 +37,6 @@ spec:
           env:
               # Space-separated list of all diceninjagaming.com records to keep updated.
               # Add or remove entries here when new public-facing services are created/retired.
-              # dropin.diceninjagaming.com is NOT here deliberately: it is a static
-              # Route53 A record pointing at the AMP VPS public IP (135.126.199.84),
-              # created and managed by hand — adding it back to this list would flip
-              # the record to the home WAN IP on the next update cycle.
               # Sensitive values (AWS_ACCESS_KEY, AWS_SECRET, AWS_ZONE_ID) live in
               # dng-sealedsecret.yaml — kept separate so non-sensitive tuning can be
               # changed without touching the sealed secret.
