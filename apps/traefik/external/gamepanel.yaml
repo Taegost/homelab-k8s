@@ -9,7 +9,12 @@ metadata:
   namespace: traefik
 spec:
   type: ExternalName
-  externalName: 192.168.5.50
+  # AMP ADS panel on the external VPS (ubuntu-gs-001), reached over the
+  # tailnet — the panel binds its tailnet address only (never 0.0.0.0 and
+  # never its public IP), so this MUST be the 100.x address. If the VPS is
+  # ever rebuilt with a new tailnet IP, update this alongside the AMP
+  # rebind (see homelab-ansible's VPS rebuild runbook section).
+  externalName: 100.122.45.2
   ports:
     - port: 8080
       targetPort: 8080
